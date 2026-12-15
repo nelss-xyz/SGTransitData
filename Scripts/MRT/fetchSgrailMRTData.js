@@ -1,11 +1,11 @@
 const fs = require('fs/promises');
 const path = require('path');
 
-const SGRAILDATA_URL = 'https://raw.githubusercontent.com/cheeaun/sgraildata/master/data/raw/master-plan-2019-rail-station-layer-geojson.geojson';
+const SGRAILDATA_URL = 'https://raw.githubusercontent.com/cheeaun/sgraildata/master/data/raw/master-plan-2025-rail-station-layer-geojson.geojson';
 const OUTPUT_FILE = './Data/Raw/mrt/sgraildata_mrt_data.json';
 
 async function fetchSgrailMRTData() {
-    console.log(`[Sgraildata] Fetching Master Plan 2019 station boundaries...`);
+    console.log(`[Sgraildata] Fetching Master Plan 2025 station boundaries...`);
     try {
         const response = await fetch(SGRAILDATA_URL);
         if (!response.ok) {
