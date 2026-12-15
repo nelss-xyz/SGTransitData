@@ -1,4 +1,5 @@
 const fs = require('fs/promises');
+const path = require('path');
 
 const SGRAILDATA_URL = 'https://raw.githubusercontent.com/cheeaun/sgraildata/master/data/raw/master-plan-2019-rail-station-layer-geojson.geojson';
 const OUTPUT_FILE = './Data/Raw/mrt/sgraildata_mrt_data.json';
@@ -35,6 +36,7 @@ async function fetchSgrailMRTData() {
             }
         }
 
+        await fs.mkdir(path.dirname(OUTPUT_FILE), { recursive: true });
         await fs.writeFile(OUTPUT_FILE, JSON.stringify(boundaries, null, 2), 'utf-8');
         console.log(`[Sgraildata] Successfully cached boundaries for ${Object.keys(boundaries).length} stations.`);
     } catch (error) {

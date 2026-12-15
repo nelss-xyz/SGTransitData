@@ -1,0 +1,101 @@
+name: Update transit data
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Which dataset(s) to update'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - bus
+          - mrt
+  schedule:
+    # 1st of every month at 00:00 UTC (08:00 SGT)
+    - cron: '0 0 1 * *'
+
+concurrency:
+  group: update-transit-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run data scraper(s)
+        env:
+          LTA_ACCOUNT_KEY: ${{ secrets.LTA_ACCOUNT_KEY }}
+          CONTACT_EMAIL: ${{ secrets.CONTACT_EMAIL }}
+        run: |
+          TARGET="${{ inputs.target || 'all' }}"
+          echo "Running target: ${TARGET}"
+          case "${TARGET}" in
+            bus)
+              npm run bus
+              ;;
+            mrt)
+              npm run mrt
+              ;;
+            all)
+              npm run data
+              ;;
+            *)
+              echo "Unknown target: ${TARGET}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check changes and prepare PR metadata
+        id: vars
+        run: |
+          if [ -z "$(git status --porcelain -- Data/Output)" ]; then
+            echo "No changes detected in Data/Output; skipping PR creation."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          timestamp=$(TZ="Asia/Singapore" date "+%Y-%m-%d %H:%M SGT")
+          echo "pr_title=Latest transit data: ${timestamp}" >> "$GITHUB_OUTPUT"
+
+          CHANGES=$(node Scripts/generateChangesSummary.js)
+          DELIMITER="EOF_$(date +%s)_$$"
+          {
+            echo "pr_body<<${DELIMITER}"
+            echo "${CHANGES}"
+            echo "${DELIMITER}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Changed files summary:"
+          git status --short -- Data/Output | head -n 50
+
+      - name: Create Pull Request
+        if: steps.vars.outputs.has_changes == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          add-paths: Data/Output
+          commit-message: ${{ steps.vars.outputs.pr_title }}
+          committer: GitHub Actions <actions@users.noreply.github.com>
+          author: GitHub Actions <actions@users.noreply.github.com>
+          title: ${{ steps.vars.outputs.pr_title }}
+          body: ${{ steps.vars.outputs.pr_body }}
+          branch: latest-data
+          delete-branch: true
+          labels: data

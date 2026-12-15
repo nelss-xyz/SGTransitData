@@ -1,4 +1,5 @@
 const fs = require('fs');
+const path = require('path');
 
 const XML_URL = 'https://www.lta.gov.sg/map/mrt/index.xml';
 const HTML_URL = 'https://www.lta.gov.sg/map/mrt/line_list.html';
@@ -43,7 +44,7 @@ async function formStationLineRelations() {
         console.log('Data fetched successfully. Parsing...');
 
         // EDGE CASE: Strip out commented future stations in the XML
-        xmlContent = xmlContent.replace(`//g`, '');
+        xmlContent = xmlContent.replace(/<!--[\s\S]*?-->/g, '');
 
         // 1. Extract the base Lines from the HTML snippet
         const linesMap = {};
@@ -96,12 +97,15 @@ async function formStationLineRelations() {
 
         // 4. Convert mapping to final JSON array and save
         const finalJSON = Object.values(linesMap);
-        fs.writeFileSync('./Data/Raw/mrt/mrt_lines_station_relation_data.json', JSON.stringify(finalJSON, null, 2));
+        const outputPath = './Data/Raw/mrt/mrt_lines_station_relation_data.json';
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+        fs.writeFileSync(outputPath, JSON.stringify(finalJSON, null, 2));
 
-        console.log('✅ Successfully extracted data and saved to mrt_lines_data.json');
+        console.log('✅ Successfully extracted data and saved to mrt_lines_station_relation_data.json');
 
     } catch (error) {
         console.error('❌ An error occurred:', error.message);
+        throw error;
     }
 }
 

@@ -231,6 +231,7 @@ async function parseLTASpatialData() {
         fetchedAt: new Date().toISOString()
     };
 
+    fs.mkdirSync(path.dirname(OUTPUT_FILE), { recursive: true });
     fs.writeFileSync(OUTPUT_FILE, JSON.stringify(outputData, null, 2));
     console.log(`[LTA] Saved spatial data to ${OUTPUT_FILE}`);
 }

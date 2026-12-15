@@ -1,5 +1,14 @@
-const LTAPredCrowdLevel = require("./Scripts/Bus/Crowd Predictor/BusPredictedCrowdLevelGetter")
-const MRTDataParser = require('./Scripts/MRT/MRTDataParser')
+'use strict';
 
-LTAPredCrowdLevel.createBusPredictedCrowdLevelData()
-MRTDataParser.parseMRTData();
+const { runBusPipeline } = require('./Scripts/Bus/BusDataScraper/BusDataParser');
+const { runMRTPipeline } = require('./Scripts/MRT/MRTDataParser');
+
+async function main() {
+    await runBusPipeline();
+    await runMRTPipeline();
+}
+
+main().catch((err) => {
+    console.error('[Data Pipeline] Fatal error:', err);
+    process.exit(1);
+});

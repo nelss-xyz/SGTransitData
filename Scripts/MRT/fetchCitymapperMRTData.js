@@ -1,4 +1,5 @@
 const fs = require('fs/promises');
+const path = require('path');
 
 const CITYMAPPER_URL = 'https://citymapper.com/api/2/routeinfo?route_ids=SingaporeMRTCircleLine%2CSingaporeMRTDowntownLine%2CSingaporeMRTEastwestLine%2CSingaporeMRTNortheastLine%2CSingaporeMRTNorthsouthLine%2CCM_SingaporeMRT_tel%2CSingaporeLRTBukitPanjangLine%2CSingaporeLRTPunggolLineEastLoop%2CSingaporeLRTPunggolLineWestLoop%2CSingaporeLRTSengkangLineEastLoop%2CSingaporeLRTSengkangLineWestLoop&region_id=sg-singapore&weekend=1&status_format=rich';
 const OUTPUT_FILE = './Data/Raw/mrt/citymapper_mrt_data.json';
@@ -31,6 +32,7 @@ async function fetchCitymapperMRTData() {
             }
         }
 
+        await fs.mkdir(path.dirname(OUTPUT_FILE), { recursive: true });
         await fs.writeFile(OUTPUT_FILE, JSON.stringify(stationCoords, null, 2), 'utf-8');
         console.log(`[Citymapper] Successfully fetched and cached coordinates for ${Object.keys(stationCoords).length} stations.`);
     } catch (error) {

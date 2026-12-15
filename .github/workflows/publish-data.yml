@@ -1,0 +1,62 @@
+name: Publish slim data branch
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Data/Output/**'
+      - '.github/workflows/publish-data.yml'
+
+concurrency:
+  group: publish-data-branch
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Build and push orphan data branch
+        run: |
+          SOURCE_SHA=$(git rev-parse --short HEAD)
+          STAGE_DIR=$(mktemp -d)
+
+          mkdir -p "${STAGE_DIR}/Data/Output"
+          rsync -a \
+            --exclude='.DS_Store' \
+            --exclude='bus/Crowd Levels' \
+            --exclude='bus/Crowd Levels/**' \
+            Data/Output/ "${STAGE_DIR}/Data/Output/"
+
+          # Verify total byte size stays safely under jsDelivr's 50 MB limit
+          TOTAL_BYTES=$(find "${STAGE_DIR}/Data/Output" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+          TOTAL_MB=$(awk "BEGIN {printf \"%.2f\", ${TOTAL_BYTES}/1048576}")
+          FILE_COUNT=$(find "${STAGE_DIR}/Data/Output" -type f | wc -l | tr -d ' ')
+          echo "Slim data branch size: ${TOTAL_MB} MB across ${FILE_COUNT} files"
+
+          MAX_BYTES=$((45 * 1024 * 1024))
+          if [ "${TOTAL_BYTES}" -gt "${MAX_BYTES}" ]; then
+            echo "::error::Published data (${TOTAL_MB} MB) exceeds 45 MB safety cap (jsDelivr limit is 50 MB)."
+            exit 1
+          fi
+
+          git config user.name "GitHub Actions"
+          git config user.email "actions@users.noreply.github.com"
+
+          git checkout --orphan data-publish-tmp
+          git rm -rf . >/dev/null 2>&1 || true
+          git clean -fdx
+
+          mkdir -p Data
+          mv "${STAGE_DIR}/Data/Output" Data/Output
+          rm -rf "${STAGE_DIR}"
+
+          git add -A Data/Output
+          git commit -m "Publish transit data from main (${SOURCE_SHA})"
+          git push --force origin HEAD:refs/heads/data

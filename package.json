@@ -10,7 +10,8 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "data": "node index.js",
     "mrt": "node Scripts/MRT/MRTDataParser.js",
-    "bus": "node Scripts/Bus/BusDataScraper/BusDataParser.js"
+    "bus": "node Scripts/Bus/BusDataScraper/BusDataParser.js",
+    "changes": "node Scripts/generateChangesSummary.js"
   },
   "dependencies": {
     "@mapbox/polyline": "^1.2.1",

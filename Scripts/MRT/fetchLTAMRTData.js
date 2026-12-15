@@ -1,5 +1,6 @@
 const cheerio = require('cheerio');
 const fs = require('fs/promises');
+const path = require('path');
 
 const BASE_URL = 'https://www.lta.gov.sg';
 const INDEX_URL = `${BASE_URL}/map/mrt/index.xml`;
@@ -37,7 +38,7 @@ async function getMasterStationList() {
         return stations;
     } catch (error) {
         console.error('Failed to fetch index.xml:', error.message);
-        process.exit(1);
+        throw error;
     }
 }
 
@@ -141,6 +142,7 @@ async function retrieveLTAMRTData() {
     }
 
     // Write to JSON
+    await fs.mkdir(path.dirname(OUTPUT_FILE), { recursive: true });
     await fs.writeFile(OUTPUT_FILE, JSON.stringify(allData, null, 2), 'utf-8');
     console.log(`\nExtraction complete! Data saved to ${OUTPUT_FILE}`);
 }

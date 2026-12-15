@@ -1,5 +1,6 @@
 const cheerio = require('cheerio');
 const fs = require('fs/promises');
+const path = require('path');
 
 const SMRT_API_URL = 'https://connect.smrt.wwprojects.com/smrt/api/station_info/?name=';
 const SBST_INFO_URL = 'https://www.sbstransit.com.sg/Service/TrainInformation';
@@ -285,6 +286,7 @@ async function fetchOperatorMRTData() {
     }
 
     console.log(`\nSaving ${allData.length} records to ${OUTPUT_FILE}...`);
+    await fs.mkdir(path.dirname(OUTPUT_FILE), { recursive: true });
     await fs.writeFile(OUTPUT_FILE, JSON.stringify(allData, null, 2), 'utf-8');
     console.log('Complete!');
 }

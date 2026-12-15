@@ -69,7 +69,7 @@ const OUT = {
 
 // ─── Entry Point ──────────────────────────────────────────────────────────────
 
-(async () => {
+async function runBusPipeline() {
     console.log('====================================');
     console.log('  SG Bus Data Parser');
     console.log(TESTING_MODE ? '  [TESTING MODE — using cached data]' : '  [LIVE MODE — fetching fresh data]');
@@ -86,7 +86,14 @@ const OUT = {
     }
 
     await parseBusData();
-})();
+}
+
+if (require.main === module) {
+    runBusPipeline().catch((err) => {
+        console.error('[Bus] Pipeline failed:', err);
+        process.exit(1);
+    });
+}
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
@@ -440,17 +447,15 @@ async function parseBusData() {
     fs.writeFileSync(OUT.firstLastTimings, JSON.stringify(firstLastTimingsOutput), 'utf8');
     fs.writeFileSync(OUT.routeLines, JSON.stringify(routeLinesOutput), 'utf8');
 
-    if (!fs.existsSync(OUT.firstLastTimingsDir)) {
-        fs.mkdirSync(OUT.firstLastTimingsDir, { recursive: true });
-    }
+    fs.rmSync(OUT.firstLastTimingsDir, { recursive: true, force: true });
+    fs.mkdirSync(OUT.firstLastTimingsDir, { recursive: true });
 
     for (const [stopCode, timings] of Object.entries(firstLastTimingsOutput)) {
         fs.writeFileSync(path.join(OUT.firstLastTimingsDir, `${stopCode}.json`), JSON.stringify(timings), 'utf8');
     }
 
-    if (!fs.existsSync(OUT.routeLinesDir)) {
-        fs.mkdirSync(OUT.routeLinesDir, { recursive: true });
-    }
+    fs.rmSync(OUT.routeLinesDir, { recursive: true, force: true });
+    fs.mkdirSync(OUT.routeLinesDir, { recursive: true });
 
     for (const [svcNo, routeData] of Object.entries(routeLinesOutput)) {
         fs.writeFileSync(path.join(OUT.routeLinesDir, `${svcNo}.json`), JSON.stringify(routeData), 'utf8');
@@ -651,4 +656,4 @@ function buildFirstLastLabel(item, allVisits, dmServicesByNo, stopNameMap, maxSe
     }
 }
 
-module.exports = { parseBusData, mapBusType };
+module.exports = { parseBusData, runBusPipeline, mapBusType };

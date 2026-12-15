@@ -1,4 +1,5 @@
 const fs = require("fs");
+const path = require("path");
 const { fetchOSMMRTData } = require('./fetchOSMMRTData');
 const { retrieveLTAMRTData } = require('./fetchLTAMRTData');
 const { fetchOperatorMRTData } = require('./fetchOperatorMRTData');
@@ -9,7 +10,7 @@ var polyline = require('@mapbox/polyline');
 const { formStationLineRelations } = require('./getLine-StationRelationsLTA');
 require('dotenv').config();
 
-const testingMode = process.env.TESTING_MODE;
+const testingMode = process.env.TESTING_MODE === 'true';
 
 // Entry point is after all module-level declarations (see bottom of constants block)
 
@@ -68,20 +69,30 @@ function getLineCodeForStationCode(code) {
 
 // ─── Entry Point ─────────────────────────────────────────────────────────────
 
-(async () => {
+async function runMRTPipeline() {
+    fs.mkdirSync('./Data/Raw/mrt', { recursive: true });
+    fs.mkdirSync('./Data/Output/mrt', { recursive: true });
+
     if (!testingMode) {
+        // Spatial data must be fetched first because fetchOperatorMRTData reads lta_spatial_data.json
+        await parseLTASpatialData();
         await fetchOSMMRTData();
         await retrieveLTAMRTData();
         await fetchOperatorMRTData();
         await fetchCitymapperMRTData();
         await fetchSgrailMRTData();
-        await parseLTASpatialData();
         await formStationLineRelations();
-        await parseMRTData();
-    } else {
-        await parseMRTData();
     }
-})();
+
+    await parseMRTData();
+}
+
+if (require.main === module) {
+    runMRTPipeline().catch((err) => {
+        console.error('[MRT] Pipeline failed:', err);
+        process.exit(1);
+    });
+}
 
 
 // ─── Main Parser ─────────────────────────────────────────────────────────────
@@ -397,13 +408,10 @@ async function parseMRTData() {
         lines: outputLines,
     };
 
-    fs.writeFile('./Data/Output/mrt/mrt.json', JSON.stringify(mrtData), (err) => {
-        if (err) {
-            console.error("Error saving MRT data:", err);
-        } else {
-            console.log("\n[Parser] MRT data generated and saved successfully!");
-        }
-    });
+    const outputPath = './Data/Output/mrt/mrt.json';
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, JSON.stringify(mrtData), 'utf8');
+    console.log("\n[Parser] MRT data generated and saved successfully!");
 }
 
 
@@ -599,5 +607,6 @@ function findOperatorData(ltaData, operatorData, stationCodes) {
 
 
 module.exports = {
-    parseMRTData
+    parseMRTData,
+    runMRTPipeline
 };

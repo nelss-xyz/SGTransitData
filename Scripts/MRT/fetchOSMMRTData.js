@@ -1,4 +1,5 @@
 const fs = require('fs');
+const path = require('path');
 require('dotenv').config();
 
 const OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
@@ -226,13 +227,14 @@ async function fetchOSMMRTData() {
             fetchedAt: new Date().toISOString(),
         };
 
+        fs.mkdirSync(path.dirname(OUTPUT_FILE), { recursive: true });
         fs.writeFileSync(OUTPUT_FILE, JSON.stringify(output, null, 2));
         console.log(`\n[OSM] All MRT data saved to ${OUTPUT_FILE}`);
         console.log(`[OSM] Summary: ${stationsData.stations.length} stations, ${routesData.length} routes`);
 
     } catch (error) {
         console.error('[OSM] Fatal error fetching MRT data:', error);
-        process.exit(1);
+        throw error;
     }
 }
 
