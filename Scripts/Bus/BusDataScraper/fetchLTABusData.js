@@ -37,10 +37,13 @@ const LTA_ROUTE_BASE   = `${LTA_BASE}/bus_route_xml`;
 const SPECIAL_CATEGORIES = ['CITYDIRECT', 'PREMIUM', 'SHUTTLEATTRACTIONS', 'SHUTTLEHOSPITALS'];
 
 // Concurrent route XML requests
-const CONCURRENCY = 5;
+const CONCURRENCY = 4;
 
 // Polite delay between batches (ms)
-const DELAY_MS = 100;
+const DELAY_MS = 150;
+const MAX_RETRIES = 3;
+const REQUEST_TIMEOUT_MS = 15000;
+const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const RAW_DIR      = path.resolve(__dirname, '../../../Data/Raw/bus');
 const STOPS_OUT    = path.join(RAW_DIR, 'lta_stops.json');
@@ -51,22 +54,56 @@ const ROUTES_OUT   = path.join(RAW_DIR, 'lta_routes.json');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function fetchText(url) {
+function fetchTextOnce(url) {
     return new Promise((resolve, reject) => {
         const lib = url.startsWith('https') ? https : http;
-        const req = lib.get(url, (res) => {
+        const req = lib.get(url, {
+            headers: {
+                'User-Agent': USER_AGENT,
+                'Accept': '*/*',
+            },
+            timeout: REQUEST_TIMEOUT_MS,
+        }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return fetchText(res.headers.location).then(resolve).catch(reject);
+                res.resume();
+                return fetchTextOnce(res.headers.location).then(resolve).catch(reject);
             }
             if (res.statusCode !== 200) {
-                return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+                res.resume();
+                const err = new Error(`HTTP ${res.statusCode} for ${url}`);
+                err.statusCode = res.statusCode;
+                return reject(err);
             }
             const chunks = [];
             res.on('data', c => chunks.push(c));
             res.on('end',  () => resolve(Buffer.concat(chunks).toString('utf8')));
         });
+        req.on('timeout', () => {
+            req.destroy(new Error(`Timeout after ${REQUEST_TIMEOUT_MS}ms for ${url}`));
+        });
         req.on('error', reject);
     });
+}
+
+async function fetchText(url) {
+    let lastError;
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+            return await fetchTextOnce(url);
+        } catch (err) {
+            lastError = err;
+            const status = err && err.statusCode;
+            if (status === 404) throw err;
+            const retryable = !status || status === 403 || status === 429 || status >= 500;
+            if (retryable && attempt < MAX_RETRIES) {
+                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 2000 * attempt;
+                await sleep(delayMs);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastError;
 }
 
 function parseXML(xmlString) {

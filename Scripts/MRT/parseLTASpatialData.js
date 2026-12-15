@@ -2,35 +2,98 @@ const fs = require('fs');
 const xlsx = require('xlsx');
 const shapefile = require('shapefile');
 const proj4 = require('proj4');
-const https = require('https');
 const AdmZip = require('adm-zip');
 const path = require('path');
+require('dotenv').config();
 
 const RAW_DIR = './Data/Raw/LTA';
 const OUTPUT_FILE = './Data/Raw/mrt/lta_spatial_data.json';
 
+const DATAMALL_GEO_BASE = 'https://datamall2.mytransport.sg/ltaodataservice/GeospatialWholeIsland';
 const LTA_URLS = {
-    boundaries: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/TrainStation_Mar2026.zip',
+    boundaries: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/TrainStation_Sep2026.zip',
     exits: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/TrainStationExit.zip',
     codes: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/Train%20Station%20Codes%20and%20Chinese%20Names.zip'
 };
 
-async function downloadAndExtract(url, destFolder) {
-    return new Promise((resolve, reject) => {
-        https.get(url, (res) => {
-            if (res.statusCode !== 200) {
-                return reject(new Error(`Failed to download ${url}: ${res.statusCode}`));
-            }
-            const data = [];
-            res.on('data', chunk => data.push(chunk));
-            res.on('end', () => {
-                const buffer = Buffer.concat(data);
-                const zip = new AdmZip(buffer);
-                zip.extractAllTo(destFolder, true);
-                resolve();
+const DOWNLOAD_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': '*/*',
+    'Referer': 'https://datamall.lta.gov.sg/content/datamall/en/static-data.html',
+};
+
+const MAX_DOWNLOAD_ATTEMPTS = 4;
+const REQUEST_TIMEOUT_MS = 30000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchBufferWithRetry(url, headers = DOWNLOAD_HEADERS) {
+    let lastError;
+    for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt++) {
+        try {
+            const res = await fetch(url, {
+                headers,
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             });
-        }).on('error', reject);
+            if (!res.ok) {
+                const err = new Error(`Failed to download ${url}: ${res.status}`);
+                err.statusCode = res.status;
+                throw err;
+            }
+            return Buffer.from(await res.arrayBuffer());
+        } catch (err) {
+            lastError = err;
+            const status = err && err.statusCode;
+            const retryable = !status || status === 403 || status === 429 || status >= 500;
+            if (retryable && attempt < MAX_DOWNLOAD_ATTEMPTS) {
+                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 3000 * attempt;
+                console.warn(`[LTA] Attempt ${attempt}/${MAX_DOWNLOAD_ATTEMPTS} failed (${err.message}); retrying in ${delayMs / 1000}s...`);
+                await sleep(delayMs);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastError;
+}
+
+async function resolveGeospatialApiUrl(datasetId) {
+    const accountKey = process.env.LTA_ACCOUNT_KEY;
+    if (!accountKey) return null;
+
+    const apiUrl = `${DATAMALL_GEO_BASE}?ID=${encodeURIComponent(datasetId)}`;
+    const buf = await fetchBufferWithRetry(apiUrl, {
+        AccountKey: accountKey,
+        accept: 'application/json',
     });
+    const data = JSON.parse(buf.toString('utf8'));
+    const link = data && Array.isArray(data.value) && data.value[0] && data.value[0].Link;
+    if (!link) {
+        throw new Error(`No download Link returned by GeospatialWholeIsland for ID=${datasetId}`);
+    }
+    return link;
+}
+
+async function downloadAndExtract(url, destFolder, { apiDatasetId = null } = {}) {
+    let downloadUrl = url;
+    let headers = DOWNLOAD_HEADERS;
+
+    if (apiDatasetId && process.env.LTA_ACCOUNT_KEY) {
+        try {
+            const s3Link = await resolveGeospatialApiUrl(apiDatasetId);
+            if (s3Link) {
+                downloadUrl = s3Link;
+                headers = { 'User-Agent': DOWNLOAD_HEADERS['User-Agent'] };
+            }
+        } catch (err) {
+            console.warn(`[LTA] GeospatialWholeIsland API lookup failed for ${apiDatasetId} (${err.message}); falling back to static URL.`);
+        }
+    }
+
+    const buffer = await fetchBufferWithRetry(downloadUrl, headers);
+    fs.rmSync(destFolder, { recursive: true, force: true });
+    fs.mkdirSync(destFolder, { recursive: true });
+    const zip = new AdmZip(buffer);
+    zip.extractAllTo(destFolder, true);
 }
 
 function findFileExt(dir, ext) {
@@ -82,11 +145,11 @@ async function parseLTASpatialData() {
     fs.mkdirSync(path.join(RAW_DIR, 'Exits'), { recursive: true });
     fs.mkdirSync(path.join(RAW_DIR, 'Codes'), { recursive: true });
 
-    await Promise.all([
-        downloadAndExtract(LTA_URLS.boundaries, path.join(RAW_DIR, 'Boundaries')),
-        downloadAndExtract(LTA_URLS.exits, path.join(RAW_DIR, 'Exits')),
-        downloadAndExtract(LTA_URLS.codes, path.join(RAW_DIR, 'Codes'))
-    ]);
+    // Download sequentially to avoid tripping datamall.lta.gov.sg burst limits;
+    // Boundaries and Exits prefer the authenticated DataMall Geospatial API (S3).
+    await downloadAndExtract(LTA_URLS.boundaries, path.join(RAW_DIR, 'Boundaries'), { apiDatasetId: 'TrainStation' });
+    await downloadAndExtract(LTA_URLS.exits, path.join(RAW_DIR, 'Exits'), { apiDatasetId: 'TrainStationExit' });
+    await downloadAndExtract(LTA_URLS.codes, path.join(RAW_DIR, 'Codes'));
 
     const CODES_FILE = findFileExt(path.join(RAW_DIR, 'Codes'), '.xls') || findFileExt(path.join(RAW_DIR, 'Codes'), '.xlsx');
     const BOUNDARIES_FILE = findFileExt(path.join(RAW_DIR, 'Boundaries'), '.shp');
@@ -143,6 +206,13 @@ async function parseLTASpatialData() {
         }
     }
 
+    const codeToStationName = {};
+    for (const [nameEn, stn] of Object.entries(stationsByName)) {
+        for (const code of stn.codes) {
+            codeToStationName[code.toUpperCase()] = nameEn;
+        }
+    }
+
     console.log('[LTA] Parsing Boundaries Shapefile...');
     const boundariesGeo = await shapefile.read(BOUNDARIES_FILE);
     for (const feature of boundariesGeo.features) {
@@ -151,8 +221,21 @@ async function parseLTASpatialData() {
         
         const cleanName = cleanStationName(nameRaw);
         
-        // Find matching station (case-insensitive)
-        const matchKey = Object.keys(stationsByName).find(k => k.toLowerCase() === cleanName.toLowerCase());
+        // Match by English station name (older Mar2026 schema: STN_NAM_DE)
+        let matchKey = Object.keys(stationsByName).find(k => k.toLowerCase() === cleanName.toLowerCase());
+
+        // Fallback: match by station code(s) (newer Sep2026+ schema: STN_NAM like "EW5" or "EW14 / NS26")
+        if (!matchKey) {
+            for (const rawPart of String(nameRaw).trim().split(/\s*[\/-]\s*/)) {
+                let code = rawPart.trim().toUpperCase();
+                if (code === 'CE1') code = 'CC34';
+                else if (code === 'CE2') code = 'CC33';
+                if (codeToStationName[code]) {
+                    matchKey = codeToStationName[code];
+                    break;
+                }
+            }
+        }
         
         if (matchKey) {
             let polygons = [];

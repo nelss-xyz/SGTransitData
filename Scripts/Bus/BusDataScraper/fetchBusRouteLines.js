@@ -20,8 +20,11 @@ const polyline = require('@mapbox/polyline');
 const LTA_KML_BASE  = 'https://www.lta.gov.sg/map/busService/bus_route_kml';
 const BUSROUTER_URL = 'https://data.busrouter.sg/v1/routes.json';
 
-const CONCURRENCY = 8;
-const DELAY_MS    = 50;
+const CONCURRENCY = 3;
+const DELAY_MS    = 250;
+const MAX_RETRIES = 3;
+const REQUEST_TIMEOUT_MS = 15000;
+const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const RAW_DIR          = path.resolve(__dirname, '../../../Data/Raw/bus');
 const ROUTE_LINES_OUT = path.join(RAW_DIR, 'lta_route_lines.json');
@@ -34,19 +37,55 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function fetchText(url) {
     return new Promise((resolve, reject) => {
         const lib = url.startsWith('https') ? https : http;
-        const req = lib.get(url, (res) => {
+        const req = lib.get(url, {
+            headers: {
+                'User-Agent': USER_AGENT,
+                'Accept': '*/*',
+            },
+            timeout: REQUEST_TIMEOUT_MS,
+        }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                res.resume();
                 return fetchText(res.headers.location).then(resolve).catch(reject);
             }
             if (res.statusCode !== 200) {
-                return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+                res.resume();
+                const err = new Error(`HTTP ${res.statusCode} for ${url}`);
+                err.statusCode = res.statusCode;
+                return reject(err);
             }
             const chunks = [];
             res.on('data', c => chunks.push(c));
             res.on('end',  () => resolve(Buffer.concat(chunks).toString('utf8')));
         });
+        req.on('timeout', () => {
+            req.destroy(new Error(`Timeout after ${REQUEST_TIMEOUT_MS}ms for ${url}`));
+        });
         req.on('error', reject);
     });
+}
+
+async function fetchKmlWithRetry(url) {
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+            return await fetchText(url);
+        } catch (err) {
+            const status = err && err.statusCode;
+            // 404 means this service/direction genuinely has no LTA KML
+            if (status === 404) throw err;
+
+            const isRateLimited = status === 403 || status === 429;
+            if (attempt < MAX_RETRIES) {
+                const backoffMs = isRateLimited ? 15000 * attempt : 2000 * attempt;
+                if (isRateLimited) {
+                    console.warn(`\n  [Route Lines] LTA rate-limited (${status}) on ${url}; backing off ${backoffMs / 1000}s (attempt ${attempt}/${MAX_RETRIES})...`);
+                }
+                await sleep(backoffMs);
+                continue;
+            }
+            throw err;
+        }
+    }
 }
 
 /**
@@ -137,13 +176,17 @@ async function fetchBusRouteLines() {
 
     for (let i = 0; i < tasks.length; i += CONCURRENCY) {
         const batch = tasks.slice(i, i + CONCURRENCY);
+        let batchRateLimited = false;
         await Promise.all(batch.map(async (t) => {
             const kmlUrl = `${LTA_KML_BASE}/${t.svcNo}-${t.dirNum}.kml`;
             let poly = null;
             try {
-                const kmlText = await fetchText(kmlUrl);
+                const kmlText = await fetchKmlWithRetry(kmlUrl);
                 poly = parseKMLToPolyline(kmlText);
             } catch (e) {
+                if (e && (e.statusCode === 403 || e.statusCode === 429)) {
+                    batchRateLimited = true;
+                }
                 // Ignore LTA HTTP errors; will fall back to BusRouter SG
             }
 
@@ -157,7 +200,9 @@ async function fetchBusRouteLines() {
         }));
 
         process.stdout.write(`\r  LTA KMLs: ${done}/${tasks.length} processed...`);
-        if (i + CONCURRENCY < tasks.length) await sleep(DELAY_MS);
+        if (i + CONCURRENCY < tasks.length) {
+            await sleep(batchRateLimited ? 15000 : DELAY_MS);
+        }
     }
     console.log(); // newline
 

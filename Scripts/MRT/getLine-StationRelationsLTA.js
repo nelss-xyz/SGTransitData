@@ -3,6 +3,39 @@ const path = require('path');
 
 const XML_URL = 'https://www.lta.gov.sg/map/mrt/index.xml';
 const HTML_URL = 'https://www.lta.gov.sg/map/mrt/line_list.html';
+const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const MAX_RETRIES = 3;
+const REQUEST_TIMEOUT_MS = 20000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchTextWithRetry(url) {
+    let lastError;
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+            const response = await fetch(url, {
+                headers: { 'User-Agent': USER_AGENT },
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            });
+            if (!response.ok) {
+                const err = new Error(`HTTP ${response.status} for ${url}`);
+                err.statusCode = response.status;
+                throw err;
+            }
+            return await response.text();
+        } catch (err) {
+            lastError = err;
+            const status = err && err.statusCode;
+            const retryable = !status || status === 403 || status === 429 || status >= 500;
+            if (retryable && attempt < MAX_RETRIES) {
+                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 2000 * attempt;
+                await sleep(delayMs);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastError;
+}
 
 
 function getParentLines(stationCode) {
@@ -29,17 +62,8 @@ async function formStationLineRelations() {
     try {
         console.log('Fetching live data from LTA servers...');
 
-        const [xmlResponse, htmlResponse] = await Promise.all([
-            fetch(XML_URL),
-            fetch(HTML_URL)
-        ]);
-
-        if (!xmlResponse.ok || !htmlResponse.ok) {
-            throw new Error(`Failed to fetch data. XML Status: ${xmlResponse.status}, HTML Status: ${htmlResponse.status}`);
-        }
-
-        let xmlContent = await xmlResponse.text();
-        const htmlContent = await htmlResponse.text();
+        let xmlContent = await fetchTextWithRetry(XML_URL);
+        const htmlContent = await fetchTextWithRetry(HTML_URL);
 
         console.log('Data fetched successfully. Parsing...');
 

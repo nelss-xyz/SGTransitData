@@ -5,21 +5,47 @@ const path = require('path');
 const BASE_URL = 'https://www.lta.gov.sg';
 const INDEX_URL = `${BASE_URL}/map/mrt/index.xml`;
 const OUTPUT_FILE = './Data/Raw/mrt/lta_mrt_data.json';
-const DELAY_MS = 25;
+const DELAY_MS = 75;
+const MAX_RETRIES = 3;
+const REQUEST_TIMEOUT_MS = 20000;
+const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 // Helper function for rate limiting
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function fetchTextWithRetry(url) {
+    let lastError;
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        try {
+            const response = await fetch(url, {
+                headers: { 'User-Agent': USER_AGENT },
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            });
+            if (!response.ok) {
+                const err = new Error(`HTTP error! status: ${response.status}`);
+                err.statusCode = response.status;
+                throw err;
+            }
+            return await response.text();
+        } catch (err) {
+            lastError = err;
+            const status = err && err.statusCode;
+            const retryable = !status || status === 403 || status === 429 || status >= 500;
+            if (retryable && attempt < MAX_RETRIES) {
+                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 2000 * attempt;
+                await sleep(delayMs);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastError;
+}
+
 async function getMasterStationList() {
     console.log(`Fetching master station list from ${INDEX_URL}...`);
     try {
-        const response = await fetch(INDEX_URL);
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-
-        // Use .text() instead of .data when working with native fetch
-        const textData = await response.text();
+        const textData = await fetchTextWithRetry(INDEX_URL);
         const $ = cheerio.load(textData, { xmlMode: true });
         const stations = [];
 
@@ -44,12 +70,7 @@ async function getMasterStationList() {
 
 async function getStationDetails(station) {
     try {
-        const response = await fetch(station.fileUrl);
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-
-        const textData = await response.text();
+        const textData = await fetchTextWithRetry(station.fileUrl);
         const $ = cheerio.load(textData);
 
         const details = {
