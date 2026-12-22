@@ -50,6 +50,8 @@ const lineCodeToName = {
 };
 
 const LRT_PREFIXES = new Set(['BP', 'ST', 'SE', 'SW', 'STC', 'PT', 'PE', 'PW', 'PTC']);
+const SBST_LINES = new Set(['NEL', 'DTL', 'STL', 'PTL']);
+const SMRT_LINES = new Set(['NSL', 'EWL', 'CCL', 'TEL', 'BPL']);
 
 const SG_BOUNDS = {
     minLat: 1.15,
@@ -681,7 +683,7 @@ async function parseMRTData() {
     const outputLines = buildLines(osmRoutes, lineRelationsData);
     console.log(`[Parser] Built ${outputLines.length} line objects`);
 
-    // ── Build canonical station name set for validating operator directions ──
+    // ── Build canonical station name set & line-level LTA terminus index ───
     const canonicalStationNames = new Set();
     const normalizeStationKey = (name) => String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
     for (const s of (ltaSpatialData.stations || [])) {
@@ -694,6 +696,7 @@ async function parseMRTData() {
             if (key) canonicalStationNames.add(key);
         }
     }
+    const lineTimingContext = buildLineTimingContext(ltaMrtData, lineRelationsData, canonicalStationNames);
 
     // ── Prepare spatial stations ────────────────────────────────────────────
     const preparedSpatialStations = (ltaSpatialData.stations || []).map(ltaStation => {
@@ -815,7 +818,7 @@ async function parseMRTData() {
         const nameZh = ltaStation.nameZh || (osmMatch && osmMatch.nameZh) || '';
         const nameTa = (osmMatch && osmMatch.nameTa) || '';
 
-        const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, codes, canonicalStationNames);
+        const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, codes, ltaStation.nameEn, lineTimingContext);
         const finalExits = buildStationExits({
             spatialExits: ltaStation.exits || [],
             operatorExits: relevantOperatorData.operatorExits,
@@ -857,7 +860,7 @@ async function parseMRTData() {
         for (const prep of preparedFallbackStations) {
             const { name, codes, osmMatch, lat, lon, rawBoundaries } = prep;
             const stationKey = name.toLowerCase();
-            const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, codes, canonicalStationNames);
+            const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, codes, name, lineTimingContext);
             const finalExits = buildStationExits({
                 spatialExits: [],
                 operatorExits: relevantOperatorData.operatorExits,
@@ -1010,13 +1013,60 @@ function buildLines(osmRoutes, lineRelationsData) {
 // ─── Operator & LTA Data Lookup ──────────────────────────────────────────────
 
 /**
- * Finds Operator & LTA station data (train times, exits, landmarks, amenities)
- * matching the station codes. LTA train timings are primary with Operator
- * directions appended when not already present. Both operator and LTA exits
- * are preserved separately for fallback landmark lookup.
+ * Auto-discover canonical LTA terminus directions per line from single-line
+ * stations in lta_mrt_data.json so operator fallback only fills genuine LTA
+ * line gaps (never appending stale pre-CCL6 SMRT labels or transfer advisories).
  */
-function findOperatorData(ltaData, operatorData, stationCodes, canonicalStationNames = new Set()) {
+function buildLineTimingContext(ltaData, lineRelationsData, canonicalStationNames) {
+    const codeToLine = new Map();
+    for (const lineRel of (lineRelationsData || [])) {
+        for (const stn of (lineRel.stations || [])) {
+            const code = normalizeStationCode(stn.code);
+            if (code) codeToLine.set(code, lineRel.lineCode);
+        }
+    }
+
+    const lineDirCounts = {};
+    for (const entry of (ltaData || [])) {
+        if (!entry || !entry.id) continue;
+        const codes = entry.id.split('-').map(normalizeStationCode).filter(Boolean);
+        const lines = [...new Set(codes.map(c => codeToLine.get(c)).filter(Boolean))];
+        if (lines.length !== 1) continue;
+        const line = lines[0];
+        if (line === 'EWL' && codes.every(c => c.startsWith('CG'))) continue;
+
+        if (!lineDirCounts[line]) lineDirCounts[line] = {};
+        for (const dir of (entry.directions || [])) {
+            if (!hasTrainTimes(dir)) continue;
+            const towards = cleanTowards(dir.towards);
+            if (!towards) continue;
+            lineDirCounts[line][towards] = (lineDirCounts[line][towards] || 0) + 1;
+        }
+    }
+
+    const lineTermini = {};
+    for (const [line, counts] of Object.entries(lineDirCounts)) {
+        const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+        const maxCount = sorted[0] ? sorted[0][1] : 0;
+        lineTermini[line] = sorted
+            .filter(([, count]) => count >= Math.max(2, maxCount * 0.2))
+            .slice(0, 2)
+            .map(([towards]) => towards);
+    }
+
+    return { codeToLine, lineTermini, canonicalStationNames };
+}
+
+/**
+ * Finds Operator & LTA station data (train times, exits, landmarks, amenities)
+ * matching the station codes. LTA train timings are primary; Operator directions
+ * are appended ONLY to fill genuine line-level gaps missing from LTA (e.g.
+ * Dhoby Ghaut NEL HarbourFront, Tampines DTL Expo, Sengkang/Punggol LRT loops),
+ * preferring the operator that actually runs the missing line.
+ */
+function findOperatorData(ltaData, operatorData, stationCodes, stationName = '', timingContext = null) {
     const normalizedCodes = [...new Set((stationCodes || []).map(normalizeStationCode).filter(Boolean))].sort();
+    const canonicalStationNames = (timingContext && timingContext.canonicalStationNames) || new Set();
     const result = {
         trainFirstLastData: [],
         operatorExits: [],
@@ -1087,8 +1137,9 @@ function findOperatorData(ltaData, operatorData, stationCodes, canonicalStationN
     }
     result.ltaExits = Array.from(ltaExitsMap.values());
 
-    // 2. Exits, amenities, and supplementary train timings from Operator Data
+    // 2. Exits, amenities, and candidate operator train timings
     const operatorExitsMap = new Map();
+    const candidateOperatorDirs = [];
     for (const entry of operatorData) {
         if (!entry) continue;
         const entryCodes = (entry.codes || []).map(normalizeStationCode).filter(Boolean);
@@ -1119,24 +1170,12 @@ function findOperatorData(ltaData, operatorData, stationCodes, canonicalStationN
         }
 
         if (Array.isArray(entry.trainFirstLastData)) {
-            const isCompleteDir = (d) =>
-                Array.isArray(d.firstTrain) && d.firstTrain.length > 0 &&
-                Array.isArray(d.lastTrain) && d.lastTrain.length > 0;
-            const hasCompleteDirection =
-                result.trainFirstLastData.some(isCompleteDir) ||
-                entry.trainFirstLastData.some(isCompleteDir);
             for (const dir of entry.trainFirstLastData) {
                 if (!hasTrainTimes(dir)) continue;
-                if (!isCompleteDir(dir) && hasCompleteDirection) continue;
                 if (!isValidOperatorDirection(dir.towards, canonicalStationNames)) continue;
-                const normTowards = normalizeTowards(dir.towards);
-                if (!normTowards || seenTowards.has(normTowards)) continue;
-                seenTowards.add(normTowards);
-                result.trainFirstLastData.push({
-                    ...dir,
-                    towards: cleanTowards(dir.towards),
-                    firstTrain: normalizeTimingEntries(dir.firstTrain),
-                    lastTrain: normalizeTimingEntries(dir.lastTrain),
+                candidateOperatorDirs.push({
+                    operator: entry.operator || '',
+                    dir,
                 });
             }
         }
@@ -1175,6 +1214,79 @@ function findOperatorData(ltaData, operatorData, stationCodes, canonicalStationN
         }
     }
     result.operatorExits = Array.from(operatorExitsMap.values());
+
+    // 3. Fill genuine line-level LTA timing gaps from operator data
+    const isCompleteDir = (d) =>
+        Array.isArray(d.firstTrain) && d.firstTrain.length > 0 &&
+        Array.isArray(d.lastTrain) && d.lastTrain.length > 0;
+    const hasCompleteDirection =
+        result.trainFirstLastData.some(isCompleteDir) ||
+        candidateOperatorDirs.some(({ dir }) => isCompleteDir(dir));
+
+    const appendOperatorDir = (dir) => {
+        if (!isCompleteDir(dir) && hasCompleteDirection) return false;
+        const normTowards = normalizeTowards(dir.towards);
+        if (!normTowards || seenTowards.has(normTowards)) return false;
+        seenTowards.add(normTowards);
+        result.trainFirstLastData.push({
+            ...dir,
+            towards: cleanTowards(dir.towards),
+            firstTrain: normalizeTimingEntries(dir.firstTrain),
+            lastTrain: normalizeTimingEntries(dir.lastTrain),
+        });
+        return true;
+    };
+
+    if (result.trainFirstLastData.length === 0 || !timingContext) {
+        // Fallback when LTA has zero timings for a station
+        for (const { dir } of candidateOperatorDirs) {
+            appendOperatorDir(dir);
+        }
+    } else {
+        const { codeToLine, lineTermini } = timingContext;
+        const stationLines = [...new Set(normalizedCodes.map(c => codeToLine.get(c)).filter(Boolean))];
+        const stationNameNorm = normalizeTowards(stationName);
+
+        for (const line of stationLines) {
+            const preferredOp = SBST_LINES.has(line) ? 'SBST' : (SMRT_LINES.has(line) ? 'SMRT' : '');
+
+            // LRT town-centre hubs (STC / PTC): supplement East & West Loop timings if absent from LTA
+            const isLrtHub = (line === 'STL' && normalizedCodes.includes('STC')) ||
+                (line === 'PTL' && normalizedCodes.includes('PTC'));
+            if (isLrtHub) {
+                const loopCandidates = candidateOperatorDirs.filter(({ operator, dir }) =>
+                    /\b(East|West)\s+Loop\b/i.test(cleanTowards(dir.towards)) &&
+                    (!preferredOp || operator === preferredOp)
+                );
+                for (const { dir } of loopCandidates) {
+                    appendOperatorDir(dir);
+                }
+                continue;
+            }
+
+            // Skip main EWL termini checks for Changi Airport branch-only codes (CG1, CG2)
+            if (line === 'EWL') {
+                const ewlCodes = normalizedCodes.filter(c => codeToLine.get(c) === 'EWL');
+                if (ewlCodes.length > 0 && ewlCodes.every(c => c.startsWith('CG'))) continue;
+            }
+
+            for (const terminus of (lineTermini[line] || [])) {
+                const termNorm = normalizeTowards(terminus);
+                if (!termNorm || termNorm === stationNameNorm || seenTowards.has(termNorm)) continue;
+
+                // Prefer the operator that actually runs this line (e.g. SBST for NEL at Dhoby Ghaut)
+                const preferredMatch = candidateOperatorDirs.find(({ operator, dir }) =>
+                    operator === preferredOp && normalizeTowards(dir.towards) === termNorm && isCompleteDir(dir)
+                );
+                const fallbackMatch = preferredMatch || candidateOperatorDirs.find(({ dir }) =>
+                    normalizeTowards(dir.towards) === termNorm && isCompleteDir(dir)
+                );
+                if (fallbackMatch) {
+                    appendOperatorDir(fallbackMatch.dir);
+                }
+            }
+        }
+    }
 
     return result;
 }
