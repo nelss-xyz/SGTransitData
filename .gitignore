@@ -1,8 +1,13 @@
 .env
+.env.*
+!.example.env
 /Data/Raw/bus/*
 /Data/Raw/mrt/*
 /Data/Raw/LTA/*
 /Data/Output/bus/Crowd Levels/
 node_modules/
+*.log
+.vscode/
+.idea/
 .DS_Store
 **/.DS_Store

@@ -4,68 +4,42 @@ const shapefile = require('shapefile');
 const proj4 = require('proj4');
 const AdmZip = require('adm-zip');
 const path = require('path');
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
+const { REPO_ROOT, USER_AGENT, fetchWithRetry, atomicWriteJSON } = require('./httpUtils');
 
-const RAW_DIR = './Data/Raw/LTA';
-const OUTPUT_FILE = './Data/Raw/mrt/lta_spatial_data.json';
+const RAW_DIR = path.join(REPO_ROOT, 'Data/Raw/LTA');
+const OUTPUT_FILE = path.join(REPO_ROOT, 'Data/Raw/mrt/lta_spatial_data.json');
 
 const DATAMALL_GEO_BASE = 'https://datamall2.mytransport.sg/ltaodataservice/GeospatialWholeIsland';
 const LTA_URLS = {
     boundaries: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/TrainStation_Sep2026.zip',
     exits: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/TrainStationExit.zip',
-    codes: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/Train%20Station%20Codes%20and%20Chinese%20Names.zip'
+    codes: 'https://datamall.lta.gov.sg/content/dam/datamall/datasets/Geospatial/Train%20Station%20Codes%20and%20Chinese%20Names.zip',
 };
 
 const DOWNLOAD_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'User-Agent': USER_AGENT,
     'Accept': '*/*',
     'Referer': 'https://datamall.lta.gov.sg/content/datamall/en/static-data.html',
 };
 
 const MAX_DOWNLOAD_ATTEMPTS = 4;
 const REQUEST_TIMEOUT_MS = 30000;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function fetchBufferWithRetry(url, headers = DOWNLOAD_HEADERS) {
-    let lastError;
-    for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt++) {
-        try {
-            const res = await fetch(url, {
-                headers,
-                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-            });
-            if (!res.ok) {
-                const err = new Error(`Failed to download ${url}: ${res.status}`);
-                err.statusCode = res.status;
-                throw err;
-            }
-            return Buffer.from(await res.arrayBuffer());
-        } catch (err) {
-            lastError = err;
-            const status = err && err.statusCode;
-            const retryable = !status || status === 403 || status === 429 || status >= 500;
-            if (retryable && attempt < MAX_DOWNLOAD_ATTEMPTS) {
-                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 3000 * attempt;
-                console.warn(`[LTA] Attempt ${attempt}/${MAX_DOWNLOAD_ATTEMPTS} failed (${err.message}); retrying in ${delayMs / 1000}s...`);
-                await sleep(delayMs);
-                continue;
-            }
-            throw err;
-        }
-    }
-    throw lastError;
-}
 
 async function resolveGeospatialApiUrl(datasetId) {
     const accountKey = process.env.LTA_ACCOUNT_KEY;
     if (!accountKey) return null;
 
     const apiUrl = `${DATAMALL_GEO_BASE}?ID=${encodeURIComponent(datasetId)}`;
-    const buf = await fetchBufferWithRetry(apiUrl, {
-        AccountKey: accountKey,
-        accept: 'application/json',
+    const data = await fetchWithRetry(apiUrl, {
+        headers: {
+            AccountKey: accountKey,
+            accept: 'application/json',
+        },
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        maxRetries: MAX_DOWNLOAD_ATTEMPTS,
+        responseType: 'json',
     });
-    const data = JSON.parse(buf.toString('utf8'));
     const link = data && Array.isArray(data.value) && data.value[0] && data.value[0].Link;
     if (!link) {
         throw new Error(`No download Link returned by GeospatialWholeIsland for ID=${datasetId}`);
@@ -82,18 +56,52 @@ async function downloadAndExtract(url, destFolder, { apiDatasetId = null } = {})
             const s3Link = await resolveGeospatialApiUrl(apiDatasetId);
             if (s3Link) {
                 downloadUrl = s3Link;
-                headers = { 'User-Agent': DOWNLOAD_HEADERS['User-Agent'] };
+                headers = { 'User-Agent': USER_AGENT };
             }
         } catch (err) {
             console.warn(`[LTA] GeospatialWholeIsland API lookup failed for ${apiDatasetId} (${err.message}); falling back to static URL.`);
         }
     }
 
-    const buffer = await fetchBufferWithRetry(downloadUrl, headers);
-    fs.rmSync(destFolder, { recursive: true, force: true });
-    fs.mkdirSync(destFolder, { recursive: true });
+    const buffer = await fetchWithRetry(downloadUrl, {
+        headers,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        maxRetries: MAX_DOWNLOAD_ATTEMPTS,
+        responseType: 'buffer',
+    });
+
+    // Validate zip before touching the existing directory
     const zip = new AdmZip(buffer);
-    zip.extractAllTo(destFolder, true);
+    const entries = zip.getEntries();
+    if (!entries || entries.length === 0) {
+        throw new Error(`Downloaded ZIP archive from ${downloadUrl} is empty.`);
+    }
+
+    const tmpFolder = `${destFolder}.tmp.${process.pid}`;
+    const bakFolder = `${destFolder}.bak.${process.pid}`;
+
+    fs.rmSync(tmpFolder, { recursive: true, force: true });
+    fs.mkdirSync(tmpFolder, { recursive: true });
+    zip.extractAllTo(tmpFolder, true);
+
+    try {
+        fs.rmSync(bakFolder, { recursive: true, force: true });
+        if (fs.existsSync(destFolder)) {
+            fs.renameSync(destFolder, bakFolder);
+        }
+        fs.renameSync(tmpFolder, destFolder);
+        fs.rmSync(bakFolder, { recursive: true, force: true });
+    } catch (err) {
+        if (!fs.existsSync(destFolder) && fs.existsSync(bakFolder)) {
+            try {
+                fs.renameSync(bakFolder, destFolder);
+            } catch {
+                // ignore restore failure
+            }
+        }
+        fs.rmSync(tmpFolder, { recursive: true, force: true });
+        throw err;
+    }
 }
 
 function findFileExt(dir, ext) {
@@ -104,7 +112,7 @@ function findFileExt(dir, ext) {
         if (file.isDirectory()) {
             const found = findFileExt(fullPath, ext);
             if (found) return found;
-        } else if (file.name.endsWith(ext)) {
+        } else if (file.name.toLowerCase().endsWith(ext.toLowerCase())) {
             return fullPath;
         }
     }
@@ -118,20 +126,12 @@ function cleanStationName(name) {
                .trim();
 }
 
-// Convert SVY21 (EPSG:3414) to WGS84 (EPSG:4326)
-// Since the geometry from LTA shapefiles might be in SVY21 format, let's check if we need to project it.
-// Actually, shapefile.read() reads the raw coordinates. We need to check if the coordinates are already lat/lon or SVY21 meters.
-// Let's assume we might need to convert. 
-// Wait, looking at the inspect output from earlier:
-// The SHAPE_AREA is ~1054, SHAPE_LEN is ~170. This implies SVY21 (meters).
-// But let's check coordinate values directly. We can use a simple SVY21 to WGS84 converter.
-
 // SVY21 Projection Definition
 proj4.defs('EPSG:3414', '+proj=tmerc +lat_0=1.366666666666667 +lon_0=103.8333333333333 +k=1 +x_0=28001.642 +y_0=38744.572 +ellps=WGS84 +units=m +no_defs');
 
 function convertCoordinates(coords) {
-    // Check if coords are already lat/lon
-    if (coords[0] >= 103 && coords[0] <= 104) {
+    // Check if coords are already WGS84 lat/lon ([lon, lat])
+    if (coords[0] >= 103 && coords[0] <= 105 && coords[1] >= 1 && coords[1] <= 2) {
         return [coords[1], coords[0]]; // Return [lat, lon]
     }
     // Convert from SVY21 [Easting, Northing] to WGS84 [lon, lat]
@@ -139,11 +139,18 @@ function convertCoordinates(coords) {
     return [wgs[1], wgs[0]]; // Return [lat, lon]
 }
 
+function normalizeExitCode(rawExitCode) {
+    const label = String(rawExitCode ?? '').trim().replace(/^(?:LRT|MRT)\s+/i, '').trim();
+    if (!label) return '';
+    if (/^Exit\b/i.test(label)) {
+        return label.replace(/^exit\b/i, 'Exit').replace(/\s+/g, ' ').trim();
+    }
+    return `Exit ${label}`;
+}
+
 async function parseLTASpatialData() {
     console.log('[LTA] Fetching Datasets...');
-    fs.mkdirSync(path.join(RAW_DIR, 'Boundaries'), { recursive: true });
-    fs.mkdirSync(path.join(RAW_DIR, 'Exits'), { recursive: true });
-    fs.mkdirSync(path.join(RAW_DIR, 'Codes'), { recursive: true });
+    fs.mkdirSync(RAW_DIR, { recursive: true });
 
     // Download sequentially to avoid tripping datamall.lta.gov.sg burst limits;
     // Boundaries and Exits prefer the authenticated DataMall Geospatial API (S3).
@@ -167,21 +174,23 @@ async function parseLTASpatialData() {
     const stationsByName = {};
 
     for (const row of excelData) {
-        const nameEn = row.mrt_station_english.trim();
+        const nameEn = String(row.mrt_station_english ?? '').trim();
+        let code = String(row.stn_code ?? '').trim();
+        if (!nameEn || !code) continue;
+
         if (!stationsByName[nameEn]) {
             stationsByName[nameEn] = {
-                nameEn: nameEn,
-                nameZh: row.mrt_station_chinese ? row.mrt_station_chinese.trim() : '',
+                nameEn,
+                nameZh: String(row.mrt_station_chinese ?? '').trim(),
                 codes: [],
                 lines: [],
                 boundaries: [],
-                exits: []
+                exits: [],
             };
         }
-        
-        let code = row.stn_code.trim();
-        let lineEn = row.mrt_line_english ? row.mrt_line_english.trim() : '';
-        let lineZh = row.mrt_line_chinese ? row.mrt_line_chinese.trim() : '';
+
+        let lineEn = String(row.mrt_line_english ?? '').trim();
+        let lineZh = String(row.mrt_line_chinese ?? '').trim();
 
         // Normalize Circle Line Extension branch codes to Circle Line CC codes
         if (code === 'CE1') {
@@ -197,12 +206,8 @@ async function parseLTASpatialData() {
         if (!stationsByName[nameEn].codes.includes(code)) {
             stationsByName[nameEn].codes.push(code);
         }
-        if (!stationsByName[nameEn].lines.some(l => l.code === code)) {
-            stationsByName[nameEn].lines.push({
-                code: code,
-                lineEn: lineEn,
-                lineZh: lineZh
-            });
+        if (!stationsByName[nameEn].lines.some((l) => l.code === code)) {
+            stationsByName[nameEn].lines.push({ code, lineEn, lineZh });
         }
     }
 
@@ -215,18 +220,23 @@ async function parseLTASpatialData() {
 
     console.log('[LTA] Parsing Boundaries Shapefile...');
     const boundariesGeo = await shapefile.read(BOUNDARIES_FILE);
-    for (const feature of boundariesGeo.features) {
-        const nameRaw = feature.properties.STN_NAM_DE || feature.properties.STN_NAM;
+    for (const feature of (boundariesGeo.features || [])) {
+        const props = feature?.properties;
+        const geomType = feature?.geometry?.type;
+        const geomCoords = feature?.geometry?.coordinates;
+        if (!props || !geomType || !Array.isArray(geomCoords)) continue;
+
+        const nameRaw = String(props.STN_NAM_DE ?? props.STN_NAM ?? '').trim();
         if (!nameRaw) continue;
-        
+
         const cleanName = cleanStationName(nameRaw);
-        
+
         // Match by English station name (older Mar2026 schema: STN_NAM_DE)
-        let matchKey = Object.keys(stationsByName).find(k => k.toLowerCase() === cleanName.toLowerCase());
+        let matchKey = Object.keys(stationsByName).find((k) => k.toLowerCase() === cleanName.toLowerCase());
 
         // Fallback: match by station code(s) (newer Sep2026+ schema: STN_NAM like "EW5" or "EW14 / NS26")
         if (!matchKey) {
-            for (const rawPart of String(nameRaw).trim().split(/\s*[\/-]\s*/)) {
+            for (const rawPart of nameRaw.split(/\s*[\/-]\s*/)) {
                 let code = rawPart.trim().toUpperCase();
                 if (code === 'CE1') code = 'CC34';
                 else if (code === 'CE2') code = 'CC33';
@@ -236,16 +246,17 @@ async function parseLTASpatialData() {
                 }
             }
         }
-        
+
         if (matchKey) {
             let polygons = [];
-            if (feature.geometry.type === 'Polygon') {
-                polygons = [feature.geometry.coordinates];
-            } else if (feature.geometry.type === 'MultiPolygon') {
-                polygons = feature.geometry.coordinates;
+            if (geomType === 'Polygon') {
+                polygons = [geomCoords];
+            } else if (geomType === 'MultiPolygon') {
+                polygons = geomCoords;
             }
-            
+
             for (const poly of polygons) {
+                if (!Array.isArray(poly) || !Array.isArray(poly[0]) || poly[0].length === 0) continue;
                 // A polygon is an array of linear rings. The first is exterior.
                 const extRing = poly[0].map(convertCoordinates);
                 stationsByName[matchKey].boundaries.push(extRing);
@@ -255,29 +266,30 @@ async function parseLTASpatialData() {
 
     console.log('[LTA] Parsing Exits Shapefile...');
     const exitsGeo = await shapefile.read(EXITS_FILE);
-    for (const feature of exitsGeo.features) {
-        const nameRaw = feature.properties.stn_name;
-        const exitCode = feature.properties.exit_code;
+    for (const feature of (exitsGeo.features || [])) {
+        const props = feature?.properties;
+        if (!props || feature?.geometry?.type !== 'Point' || !Array.isArray(feature.geometry.coordinates)) continue;
+
+        const nameRaw = String(props.stn_name ?? '').trim();
+        const exitCode = normalizeExitCode(props.exit_code);
         if (!nameRaw || !exitCode) continue;
 
         const cleanName = cleanStationName(nameRaw);
-        const matchKey = Object.keys(stationsByName).find(k => k.toLowerCase() === cleanName.toLowerCase());
+        const matchKey = Object.keys(stationsByName).find((k) => k.toLowerCase() === cleanName.toLowerCase());
 
-        if (matchKey && feature.geometry.type === 'Point') {
-            let finalExitCode = exitCode;
-            // Prefix LRT exits if they belong to an LRT station to avoid collisions with MRT exits
-            if (/LRT/i.test(nameRaw) && !/^LRT\s/i.test(finalExitCode)) {
-                finalExitCode = `LRT ${finalExitCode}`;
-            }
+        if (matchKey) {
+            const isLrt = /LRT/i.test(nameRaw);
+            const existingExit = stationsByName[matchKey].exits.find(
+                (e) => e.exitCode.toLowerCase() === exitCode.toLowerCase() && Boolean(e.isLrt) === isLrt
+            );
 
-            const existingExit = stationsByName[matchKey].exits.find(e => e.exitCode.toLowerCase() === finalExitCode.toLowerCase());
-            
-            // Deduplicate: If an exit with this exact name already exists, skip it (take the first one)
+            // Deduplicate within (exitCode, isLrt) so MRT Exit A and LRT Exit A are both kept
             if (!existingExit) {
                 const coords = convertCoordinates(feature.geometry.coordinates);
                 stationsByName[matchKey].exits.push({
-                    exitCode: finalExitCode,
-                    coordinates: coords
+                    exitCode,
+                    coordinates: coords,
+                    isLrt,
                 });
             } else {
                 stationsByName[matchKey].hasDuplicateExits = true;
@@ -286,18 +298,29 @@ async function parseLTASpatialData() {
     }
 
     const outputStations = Object.values(stationsByName);
+    if (outputStations.length === 0) {
+        throw new Error(`Refusing to overwrite ${OUTPUT_FILE}: parsed 0 stations.`);
+    }
 
     // Compute a centroid for each station to use as its main latitude/longitude
     for (const stn of outputStations) {
-        if (stn.boundaries.length > 0) {
+        if (stn.boundaries.length > 0 && stn.boundaries[0].length > 0) {
+            const ring = stn.boundaries[0];
+            let limit = ring.length;
+            // Skip duplicate closing vertex on closed GeoJSON rings
+            if (limit > 1 && ring[0][0] === ring[limit - 1][0] && ring[0][1] === ring[limit - 1][1]) {
+                limit -= 1;
+            }
             let latSum = 0, lonSum = 0, count = 0;
-            for (const pt of stn.boundaries[0]) { // use first boundary
-                latSum += pt[0];
-                lonSum += pt[1];
+            for (let i = 0; i < limit; i++) {
+                latSum += ring[i][0];
+                lonSum += ring[i][1];
                 count++;
             }
-            stn.latitude = latSum / count;
-            stn.longitude = lonSum / count;
+            if (count > 0) {
+                stn.latitude = latSum / count;
+                stn.longitude = lonSum / count;
+            }
         } else if (stn.exits.length > 0) {
             let latSum = 0, lonSum = 0;
             for (const exit of stn.exits) {
@@ -311,16 +334,18 @@ async function parseLTASpatialData() {
 
     const outputData = {
         stations: outputStations,
-        fetchedAt: new Date().toISOString()
+        fetchedAt: new Date().toISOString(),
     };
 
-    fs.mkdirSync(path.dirname(OUTPUT_FILE), { recursive: true });
-    fs.writeFileSync(OUTPUT_FILE, JSON.stringify(outputData, null, 2));
-    console.log(`[LTA] Saved spatial data to ${OUTPUT_FILE}`);
+    atomicWriteJSON(OUTPUT_FILE, outputData);
+    console.log(`[LTA] Saved spatial data (${outputStations.length} stations) to ${OUTPUT_FILE}`);
 }
 
 if (require.main === module) {
-    parseLTASpatialData().catch(console.error);
+    parseLTASpatialData().catch((err) => {
+        console.error('[LTA] Fatal error:', err.message);
+        process.exit(1);
+    });
 }
 
 module.exports = { parseLTASpatialData };

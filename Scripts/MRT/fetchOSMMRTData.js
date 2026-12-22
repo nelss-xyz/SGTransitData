@@ -1,37 +1,35 @@
-const fs = require('fs');
 const path = require('path');
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
+const { REPO_ROOT, atomicWriteJSON, sleep } = require('./httpUtils');
 
 const DEFAULT_OVERPASS_ENDPOINTS = [
-    'https://overpass-api.de/api/interpreter',
     'https://overpass.openstreetmap.fr/api/interpreter',
+    'https://overpass-api.de/api/interpreter',
     'https://maps.vk.com/osm/tools/overpass/api/interpreter',
     'https://overpass.private.coffee/api/interpreter',
 ];
 const OVERPASS_ENDPOINTS = process.env.OVERPASS_URL
-    ? [process.env.OVERPASS_URL, ...DEFAULT_OVERPASS_ENDPOINTS.filter(u => u !== process.env.OVERPASS_URL)]
+    ? [process.env.OVERPASS_URL, ...DEFAULT_OVERPASS_ENDPOINTS.filter((u) => u !== process.env.OVERPASS_URL)]
     : DEFAULT_OVERPASS_ENDPOINTS;
 
 const REQUEST_TIMEOUT_MS = 45000;
 const MAX_RETRY_ROUNDS = 3;
 const RETRY_BASE_DELAY_MS = 5000;
-const OUTPUT_FILE = './Data/Raw/mrt/osm_mrt_data.json';
+const OUTPUT_FILE = path.join(REPO_ROOT, 'Data/Raw/mrt/osm_mrt_data.json');
 
 // Singapore bounding box (south, west, north, east) used to pre-filter spatial
 // lookups before applying the exact Singapore admin area polygon.
 const SG_BBOX = '1.15,103.58,1.48,104.10';
 
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
 let preferredEndpoint = null;
 
 /**
  * Fetches all Singapore MRT/LRT data from OpenStreetMap via the Overpass API.
- * 
+ *
  * Makes 2 requests:
  *   1. Stations and subway entrances
  *   2. Rail line route geometries
- * 
+ *
  * Parses the raw OSM data into a structured intermediate JSON format
  * that MRTDataParser.js can consume.
  */
@@ -42,9 +40,9 @@ async function fetchFromOverpassEndpoint(endpoint, query, description) {
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             'Accept': 'application/json',
-            'User-Agent': `SGTransitDataScript ${process.env.CONTACT_EMAIL}`
+            'User-Agent': `SGTransitDataScript ${process.env.CONTACT_EMAIL}`,
         },
-        body: `data=${encodeURIComponent(query)}`,
+        body: new URLSearchParams({ data: query }).toString(),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
@@ -83,7 +81,7 @@ async function queryOverpass(query, description) {
     }
 
     const endpoints = preferredEndpoint
-        ? [preferredEndpoint, ...OVERPASS_ENDPOINTS.filter(u => u !== preferredEndpoint)]
+        ? [preferredEndpoint, ...OVERPASS_ENDPOINTS.filter((u) => u !== preferredEndpoint)]
         : OVERPASS_ENDPOINTS;
 
     const errors = [];
@@ -121,14 +119,14 @@ const QUERY_STATIONS = `
 [out:json][timeout:60][bbox:${SG_BBOX}];
 area["ISO3166-1"="SG"]["admin_level"="2"]->.sg;
 
-// All MRT/LRT station nodes
+// All MRT/LRT stations (nodes, ways, and relations)
 // Includes subway, light_rail, and monorail (BP/PE/PW LRT are tagged as monorail)
 (
-  node(area.sg)["railway"="station"]["station"~"subway|light_rail|monorail"];
-  node(area.sg)["railway"="station"]["public_transport"="station"]["ref"~"^(BP|PE|PW|SE|SW|STC|PTC)"];
+  nwr(area.sg)["railway"="station"]["station"~"subway|light_rail|monorail"];
+  nwr(area.sg)["railway"="station"]["public_transport"="station"]["ref"~"^(BP|PE|PW|SE|SW|STC|PTC)"];
   node(area.sg)["railway"="subway_entrance"];
 );
-out body;
+out center;
 `;
 
 
@@ -146,51 +144,55 @@ out geom;
 
 /**
  * Processes the raw Overpass response for Query 1 into structured data.
- * 
+ *
  * Returns an object with:
- *   - stations: array of { osmId, name, nameZh, nameTa, ref, lat, lon, network, ... }
- *   - entrances: array of { osmId, name/ref, lat, lon }
- *   - stopAreas: array of { osmId, name, members: [...] }
- *   - buildings: array of { osmId, coordinates: [[lat,lon], ...] }
- *   - stationEntranceMap: { stationOsmId -> [entranceOsmId, ...] }
+ *   - stations: array of { osmId, osmType, name, nameZh, nameTa, ref, lat, lon, network, station }
+ *   - entrances: array of { osmId, name, ref, rawName, stationName, network, lat, lon }
  */
 function processStationsData(data) {
-    const nodes = {};    // id -> node element (for resolving way node refs)
     const stations = [];
     const entrances = [];
 
-    // First pass: index all nodes by ID (needed to resolve way geometries)
     for (const el of data.elements) {
-        if (el.type === 'node') {
-            nodes[el.id] = el;
-        }
-    }
+        if (!el.tags) continue;
+        if (el.type !== 'node' && el.type !== 'way' && el.type !== 'relation') continue;
 
-    // Second pass: categorize elements
-    for (const el of data.elements) {
-        if (el.type === 'node' && el.tags) {
-            if (el.tags.railway === 'station' && (/subway|light_rail|monorail/.test(el.tags.station) || (el.tags.public_transport === 'station' && el.tags.ref))) {
-                stations.push({
-                    osmId: el.id,
-                    osmType: 'node',
-                    name: el.tags.name || '',
-                    nameZh: el.tags['name:zh'] || '',
-                    nameTa: el.tags['name:ta'] || '',
-                    ref: el.tags.ref || '',
-                    lat: el.lat,
-                    lon: el.lon,
-                    network: el.tags.network || '',
-                    station: el.tags.station || '',
-                });
-            }
-            if (el.tags.railway === 'subway_entrance') {
-                entrances.push({
-                    osmId: el.id,
-                    name: el.tags.ref || el.tags.name || 'Unlabeled',
-                    lat: el.lat,
-                    lon: el.lon,
-                });
-            }
+        const lat = el.type === 'node' ? el.lat : el.center && el.center.lat;
+        const lon = el.type === 'node' ? el.lon : el.center && el.center.lon;
+
+        const isRailStation =
+            el.tags.railway === 'station' &&
+            ((typeof el.tags.station === 'string' && /subway|light_rail|monorail/.test(el.tags.station)) ||
+                (el.tags.public_transport === 'station' && Boolean(el.tags.ref)));
+
+        if (isRailStation) {
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+            stations.push({
+                osmId: el.id,
+                osmType: el.type,
+                name: el.tags.name || '',
+                nameZh: el.tags['name:zh'] || el.tags['name:zh-Hans'] || '',
+                nameTa: el.tags['name:ta'] || '',
+                ref: el.tags.ref || '',
+                lat,
+                lon,
+                network: el.tags.network || '',
+                station: el.tags.station || '',
+            });
+        }
+
+        if (el.type === 'node' && el.tags.railway === 'subway_entrance') {
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+            entrances.push({
+                osmId: el.id,
+                name: el.tags.ref || el.tags.name || 'Unlabeled',
+                ref: el.tags.ref || '',
+                rawName: el.tags.name || '',
+                stationName: el.tags.station || el.tags.description || '',
+                network: el.tags.network || '',
+                lat,
+                lon,
+            });
         }
     }
 
@@ -203,9 +205,9 @@ function processStationsData(data) {
 
 /**
  * Processes the raw Overpass response for Query 2 (rail routes).
- * 
+ *
  * Returns an array of route objects:
- *   { name, ref, colour, network, routeType, geometry: [[lat,lon], ...segments] }
+ *   { name, ref, colour, network, routeType, osmId, segments }
  */
 function processRoutesData(data) {
     const routes = [];
@@ -218,7 +220,7 @@ function processRoutesData(data) {
         const segments = [];
         for (const member of (el.members || [])) {
             if (member.type === 'way' && member.geometry && member.geometry.length > 0) {
-                const coords = member.geometry.map(p => [p.lat, p.lon]);
+                const coords = member.geometry.map((p) => [p.lat, p.lon]);
                 segments.push(coords);
             }
         }
@@ -240,42 +242,16 @@ function processRoutesData(data) {
 }
 
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function computeCentroid(points) {
-    const sum = points.reduce(
-        (acc, p) => ({ lat: acc.lat + p.lat, lon: acc.lon + p.lon }),
-        { lat: 0, lon: 0 }
-    );
-    return {
-        lat: sum.lat / points.length,
-        lon: sum.lon / points.length,
-    };
-}
-
-function haversineDistance(lat1, lon1, lat2, lon2) {
-    const R = 6371000; // metres
-    const dLat = ((lat2 - lat1) * Math.PI) / 180;
-    const dLon = ((lon2 - lon1) * Math.PI) / 180;
-    const a =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos((lat1 * Math.PI) / 180) *
-        Math.cos((lat2 * Math.PI) / 180) *
-        Math.sin(dLon / 2) ** 2;
-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 async function fetchOSMMRTData() {
     try {
-        // Query 1: Stations, entrances, stop areas, buildings
-        const stationsRaw = await queryOverpass(QUERY_STATIONS, 'stations/entrances/buildings');
+        // Query 1: Stations and subway entrances
+        const stationsRaw = await queryOverpass(QUERY_STATIONS, 'stations and subway entrances');
 
         // Brief delay to be respectful to the Overpass server
         console.log('[OSM] Waiting 5s before next query...');
-        await new Promise(r => setTimeout(r, 5000));
+        await sleep(5000);
 
         // Query 2: Rail line routes
         const routesRaw = await queryOverpass(QUERY_ROUTES, 'rail line routes');
@@ -284,17 +260,21 @@ async function fetchOSMMRTData() {
         const stationsData = processStationsData(stationsRaw);
         const routesData = processRoutesData(routesRaw);
 
+        if (stationsData.stations.length === 0 || routesData.length === 0) {
+            throw new Error(
+                `Refusing to overwrite ${OUTPUT_FILE}: parsed ${stationsData.stations.length} stations and ${routesData.length} routes.`
+            );
+        }
+
         const output = {
             ...stationsData,
             routes: routesData,
             fetchedAt: new Date().toISOString(),
         };
 
-        fs.mkdirSync(path.dirname(OUTPUT_FILE), { recursive: true });
-        fs.writeFileSync(OUTPUT_FILE, JSON.stringify(output, null, 2));
+        atomicWriteJSON(OUTPUT_FILE, output);
         console.log(`\n[OSM] All MRT data saved to ${OUTPUT_FILE}`);
-        console.log(`[OSM] Summary: ${stationsData.stations.length} stations, ${routesData.length} routes`);
-
+        console.log(`[OSM] Summary: ${stationsData.stations.length} stations, ${stationsData.entrances.length} entrances, ${routesData.length} routes`);
     } catch (error) {
         console.error('[OSM] Fatal error fetching MRT data:', error);
         throw error;
@@ -302,3 +282,10 @@ async function fetchOSMMRTData() {
 }
 
 module.exports = { fetchOSMMRTData };
+
+if (require.main === module) {
+    fetchOSMMRTData().catch((err) => {
+        console.error('[OSM] Fatal error:', err.message);
+        process.exit(1);
+    });
+}

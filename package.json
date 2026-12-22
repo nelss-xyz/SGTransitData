@@ -1,13 +1,16 @@
 {
   "name": "sg-bus-datahub",
   "version": "1.0.0",
-  "description": "Scripts to gather data to power features inthe SG Bus app",
+  "description": "Scripts to gather data to power features in the SG Bus app",
   "license": "ISC",
   "author": "nelss",
   "type": "commonjs",
   "main": "index.js",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node Scripts/validateOutput.js",
     "data": "node index.js",
     "mrt": "node Scripts/MRT/MRTDataParser.js",
     "bus": "node Scripts/Bus/BusDataScraper/BusDataParser.js",
@@ -15,15 +18,12 @@
   },
   "dependencies": {
     "@mapbox/polyline": "^1.2.1",
-    "adm-zip": "^0.5.17",
+    "adm-zip": "^0.6.1",
     "cheerio": "^1.2.0",
     "dotenv": "^17.4.2",
     "proj4": "^2.20.8",
     "shapefile": "^0.6.6",
-    "xlsx": "^0.18.5",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "xml2js": "^0.6.2"
-  },
-  "devDependencies": {
-    "dbffile": "^1.12.0"
   }
 }

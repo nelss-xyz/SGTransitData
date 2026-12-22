@@ -12,9 +12,8 @@
  *                                          (Premium, City Direct, Shuttle only)
  *
  * Key format in lta_routes.json:
- *   CITYDIRECT / PREMIUM      → keyed by service number  (e.g. "651", "-P13")
- *   SHUTTLEATTRACTIONS        → keyed by description string (e.g. "RWS 8 - ...")
- *   SHUTTLEHOSPITALS          → keyed by description string (e.g. "Changi General Hospital...")
+ *   CITYDIRECT / numeric PREMIUM → keyed by service number (e.g. "651")
+ *   -* PREMIUM / SHUTTLE*        → keyed by description string (e.g. "RWS 8 - ...")
  *
  * Special service categories scraped (not on DataMall):
  *   CITYDIRECT, PREMIUM, SHUTTLEATTRACTIONS, SHUTTLEHOSPITALS
@@ -22,94 +21,45 @@
 
 'use strict';
 
-const https  = require('https');
-const http   = require('http');
-const fs     = require('fs');
-const path   = require('path');
+const fs = require('fs');
+const path = require('path');
 const xml2js = require('xml2js');
+const { fetchTextWithRetry, atomicWriteJSON, sleep } = require('./httpUtils');
 
-const LTA_BASE         = 'https://www.lta.gov.sg/map/busService';
-const LTA_STOPS_XML    = `${LTA_BASE}/bus_stops.xml`;
+const LTA_BASE = 'https://www.lta.gov.sg/map/busService';
+const LTA_STOPS_XML = `${LTA_BASE}/bus_stops.xml`;
 const LTA_SERVICES_XML = `${LTA_BASE}/bus_services.xml`;
-const LTA_ROUTE_BASE   = `${LTA_BASE}/bus_route_xml`;
+const LTA_ROUTE_BASE = `${LTA_BASE}/bus_route_xml`;
 
 // Only fetch routes for services in these LTA-only categories
 const SPECIAL_CATEGORIES = ['CITYDIRECT', 'PREMIUM', 'SHUTTLEATTRACTIONS', 'SHUTTLEHOSPITALS'];
 
-// Concurrent route XML requests
 const CONCURRENCY = 4;
-
-// Polite delay between batches (ms)
 const DELAY_MS = 150;
+const RATE_LIMIT_BATCH_DELAY_MS = 12000;
 const MAX_RETRIES = 3;
 const REQUEST_TIMEOUT_MS = 15000;
-const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const MAX_FAILURE_RATIO = 0.1;
 
-const RAW_DIR      = path.resolve(__dirname, '../../../Data/Raw/bus');
-const STOPS_OUT    = path.join(RAW_DIR, 'lta_stops.json');
+const RAW_DIR = path.resolve(__dirname, '../../../Data/Raw/bus');
+const STOPS_OUT = path.join(RAW_DIR, 'lta_stops.json');
 const SERVICES_OUT = path.join(RAW_DIR, 'lta_services.json');
-const ROUTES_OUT   = path.join(RAW_DIR, 'lta_routes.json');
+const ROUTES_OUT = path.join(RAW_DIR, 'lta_routes.json');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-function fetchTextOnce(url) {
-    return new Promise((resolve, reject) => {
-        const lib = url.startsWith('https') ? https : http;
-        const req = lib.get(url, {
-            headers: {
-                'User-Agent': USER_AGENT,
-                'Accept': '*/*',
-            },
-            timeout: REQUEST_TIMEOUT_MS,
-        }, (res) => {
-            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                res.resume();
-                return fetchTextOnce(res.headers.location).then(resolve).catch(reject);
-            }
-            if (res.statusCode !== 200) {
-                res.resume();
-                const err = new Error(`HTTP ${res.statusCode} for ${url}`);
-                err.statusCode = res.statusCode;
-                return reject(err);
-            }
-            const chunks = [];
-            res.on('data', c => chunks.push(c));
-            res.on('end',  () => resolve(Buffer.concat(chunks).toString('utf8')));
-        });
-        req.on('timeout', () => {
-            req.destroy(new Error(`Timeout after ${REQUEST_TIMEOUT_MS}ms for ${url}`));
-        });
-        req.on('error', reject);
-    });
-}
-
-async function fetchText(url) {
-    let lastError;
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-        try {
-            return await fetchTextOnce(url);
-        } catch (err) {
-            lastError = err;
-            const status = err && err.statusCode;
-            if (status === 404) throw err;
-            const retryable = !status || status === 403 || status === 429 || status >= 500;
-            if (retryable && attempt < MAX_RETRIES) {
-                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 2000 * attempt;
-                await sleep(delayMs);
-                continue;
-            }
-            throw err;
-        }
-    }
-    throw lastError;
+function encodePathSegments(filePath) {
+    return String(filePath)
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
 }
 
 function parseXML(xmlString) {
     return new Promise((resolve, reject) => {
         xml2js.parseString(xmlString, { trim: true, explicitArray: false }, (err, r) => {
-            if (err) reject(err); else resolve(r);
+            if (err) reject(err);
+            else resolve(r);
         });
     });
 }
@@ -118,17 +68,35 @@ function parseXML(xmlString) {
 
 async function fetchLTAStops() {
     console.log(`  Fetching ${LTA_STOPS_XML}...`);
-    const xml    = await fetchText(LTA_STOPS_XML);
+    const xml = await fetchTextWithRetry(LTA_STOPS_XML, {
+        maxRetries: MAX_RETRIES,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        logPrefix: '[LTA Bus]',
+    });
     const parsed = await parseXML(xml);
-    let rawStops = parsed.busstops.busstop;
+    let rawStops = parsed && parsed.busstops && parsed.busstops.busstop;
+    if (!rawStops) {
+        throw new Error('Unexpected bus_stops.xml payload: missing busstops.busstop');
+    }
     if (!Array.isArray(rawStops)) rawStops = [rawStops];
 
-    const stops = rawStops.map(s => ({
-        code:    s.$.name,
-        name:    s.details || '',
-        lat:     parseFloat(s.coordinates.lat),
-        lng:     parseFloat(s.coordinates.long),
-    }));
+    const stops = [];
+    for (const s of rawStops) {
+        const code = s && s.$ && s.$.name ? String(s.$.name).trim() : '';
+        if (!code) continue;
+        const lat = parseFloat(s.coordinates && s.coordinates.lat);
+        const lng = parseFloat(s.coordinates && s.coordinates.long);
+        stops.push({
+            code,
+            name: typeof s.details === 'string' ? s.details.trim() : '',
+            lat: Number.isFinite(lat) ? lat : null,
+            lng: Number.isFinite(lng) ? lng : null,
+        });
+    }
+
+    if (stops.length === 0) {
+        throw new Error('Parsed 0 stops from bus_stops.xml; refusing to overwrite cache.');
+    }
 
     console.log(`  Found ${stops.length} stops in LTA XML`);
     return stops;
@@ -138,31 +106,47 @@ async function fetchLTAStops() {
 
 async function fetchLTAServices() {
     console.log(`  Fetching ${LTA_SERVICES_XML}...`);
-    const xml    = await fetchText(LTA_SERVICES_XML);
+    const xml = await fetchTextWithRetry(LTA_SERVICES_XML, {
+        maxRetries: MAX_RETRIES,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        logPrefix: '[LTA Bus]',
+    });
     const parsed = await parseXML(xml);
-    const root   = parsed.bus_service_list;
+    const root = parsed && parsed.bus_service_list;
+    if (!root || typeof root !== 'object') {
+        throw new Error('Unexpected bus_services.xml payload: missing bus_service_list');
+    }
 
     const services = [];
 
     for (const [category, section] of Object.entries(root)) {
+        if (!section || typeof section !== 'object') continue;
         let svcList = section.bus_service;
         if (!svcList) continue;
         if (!Array.isArray(svcList)) svcList = [svcList];
 
         for (const svc of svcList) {
+            if (!svc || !svc.number) continue;
             let routeFiles = [];
             if (svc.routeFile && svc.routeFile.file) {
-                routeFiles = Array.isArray(svc.routeFile.file)
+                routeFiles = (Array.isArray(svc.routeFile.file)
                     ? svc.routeFile.file
-                    : [svc.routeFile.file];
+                    : [svc.routeFile.file]
+                )
+                    .map((f) => (typeof f === 'string' ? f.trim() : ''))
+                    .filter(Boolean);
             }
             services.push({
-                number:      svc.number,
+                number: String(svc.number).trim(),
                 category,
-                description: svc.description || null,
+                description: typeof svc.description === 'string' ? svc.description.trim() || null : null,
                 routeFiles,
             });
         }
+    }
+
+    if (services.length === 0) {
+        throw new Error('Parsed 0 services from bus_services.xml; refusing to overwrite cache.');
     }
 
     console.log(`  Found ${services.length} services in LTA XML`);
@@ -172,108 +156,155 @@ async function fetchLTAServices() {
 // ─── Fetch LTA route XMLs for special services ────────────────────────────────
 
 async function fetchLTARoutes(services) {
-    const specialServices = services.filter(s => SPECIAL_CATEGORIES.includes(s.category));
+    const specialServices = services.filter((s) => SPECIAL_CATEGORIES.includes(s.category));
     console.log(`  Fetching route XMLs for ${specialServices.length} special services...`);
 
-    // Collect unique route files across all special services
-    const fileToServices = {}; // routeFile → [serviceNo, ...]
+    // Collect unique route files preserving deterministic order
+    const uniqueFiles = [];
+    const seenFiles = new Set();
     for (const svc of specialServices) {
         for (const file of svc.routeFiles) {
-            if (!fileToServices[file]) fileToServices[file] = [];
-            fileToServices[file].push(svc.number);
+            if (!seenFiles.has(file)) {
+                seenFiles.add(file);
+                uniqueFiles.push(file);
+            }
         }
     }
-    const uniqueFiles = Object.keys(fileToServices);
 
-    const results = {}; // serviceNo → { directions: [ { name, stops: string[] }, ... ], fare, schedule }
-
+    const fileDataByName = new Map();
     let done = 0;
+    let failedCount = 0;
     const total = uniqueFiles.length;
 
-    // Process in batches
+    // Fetch each unique file independently so Promise.all order never scrambles direction order
     for (let i = 0; i < uniqueFiles.length; i += CONCURRENCY) {
         const batch = uniqueFiles.slice(i, i + CONCURRENCY);
-        await Promise.all(batch.map(async (file) => {
-            const url = `${LTA_ROUTE_BASE}/${file}`;
-            try {
-                const xml    = await fetchText(url);
-                const parsed = await parseXML(xml);
-                const route  = parsed.route;
+        let batchRateLimited = false;
 
-                let directions = route.direction;
-                if (!directions) return;
-                if (!Array.isArray(directions)) directions = [directions];
+        await Promise.all(
+            batch.map(async (file) => {
+                const url = `${LTA_ROUTE_BASE}/${encodePathSegments(file)}`;
+                try {
+                    const xml = await fetchTextWithRetry(url, {
+                        maxRetries: MAX_RETRIES,
+                        timeoutMs: REQUEST_TIMEOUT_MS,
+                        onRateLimit: () => {
+                            batchRateLimited = true;
+                        },
+                        logPrefix: '[LTA Bus]',
+                    });
+                    const parsed = await parseXML(xml);
+                    const route = parsed && parsed.route;
+                    if (!route) return;
 
-                const dirData = directions.map(dir => {
-                    let stops = dir.busstop;
-                    if (!stops) return { name: dir.$.name || '', stops: [] };
-                    if (!Array.isArray(stops)) stops = [stops];
-                    const stopCodes = stops.map(s => (typeof s === 'string' ? s : s.$.name));
-                    return { name: dir.$.name || '', stops: stopCodes };
-                });
+                    let directions = route.direction;
+                    if (!directions) return;
+                    if (!Array.isArray(directions)) directions = [directions];
 
-                let parsedFare = null;
-                if (route.fare && typeof route.fare === 'string') {
-                    parsedFare = route.fare.trim();
-                }
+                    const dirData = directions.map((dir) => {
+                        const dirName = (dir && dir.$ && dir.$.name) ? String(dir.$.name).trim() : '';
+                        let stops = dir && dir.busstop;
+                        if (!stops) return { name: dirName, stops: [] };
+                        if (!Array.isArray(stops)) stops = [stops];
+                        const stopCodes = stops
+                            .map((s) => (typeof s === 'string' ? s.trim() : s && s.$ && s.$.name ? String(s.$.name).trim() : ''))
+                            .filter(Boolean);
+                        return { name: dirName, stops: stopCodes };
+                    });
 
-                let parsedSchedule = null;
-                if (route.schedule) {
-                    if (typeof route.schedule === 'string') {
-                        parsedSchedule = route.schedule.trim();
-                    } else if (route.schedule.title) {
-                        parsedSchedule = route.schedule.title.trim();
+                    let parsedFare = null;
+                    if (typeof route.fare === 'string' && route.fare.trim()) {
+                        parsedFare = route.fare.trim();
                     }
-                }
 
-                // Attach these directions, fare, and schedule to each service that uses this route file
-                for (const svcNo of fileToServices[file]) {
-                    if (!results[svcNo]) {
-                        results[svcNo] = { directions: [], fare: null, schedule: null };
+                    let parsedSchedule = null;
+                    if (route.schedule) {
+                        if (typeof route.schedule === 'string' && route.schedule.trim()) {
+                            parsedSchedule = route.schedule.trim();
+                        } else if (typeof route.schedule.title === 'string' && route.schedule.title.trim()) {
+                            parsedSchedule = route.schedule.title.trim();
+                        }
                     }
-                    // Avoid duplicates if multiple files map to same service
-                    for (const dir of dirData) {
-                        results[svcNo].directions.push(dir);
-                    }
-                    if (parsedFare) results[svcNo].fare = parsedFare;
-                    if (parsedSchedule) results[svcNo].schedule = parsedSchedule;
+
+                    fileDataByName.set(file, {
+                        directions: dirData,
+                        fare: parsedFare,
+                        schedule: parsedSchedule,
+                    });
+                } catch (e) {
+                    failedCount++;
+                    console.warn(`\n  Warning: Failed to fetch ${url}: ${e.message}`);
                 }
-            } catch (e) {
-                console.warn(`\n  Warning: Failed to fetch ${url}: ${e.message}`);
-            }
-            done++;
-        }));
+                done++;
+            })
+        );
 
         process.stdout.write(`\r  Route XMLs: ${done}/${total} fetched...`);
-        if (i + CONCURRENCY < uniqueFiles.length) await sleep(DELAY_MS);
+        if (i + CONCURRENCY < uniqueFiles.length) {
+            await sleep(batchRateLimited ? RATE_LIMIT_BATCH_DELAY_MS : DELAY_MS);
+        }
     }
 
     console.log(); // newline
 
-    // Attach additional metadata from service list.
-    // For SHUTTLEATTRACTIONS and SHUTTLEHOSPITALS, use the description as the key
-    // so the parser can use it directly as the service display name.
+    if (total > 0 && failedCount / total > MAX_FAILURE_RATIO) {
+        throw new Error(
+            `Aborting LTA route scrape: ${failedCount}/${total} (${((failedCount / total) * 100).toFixed(1)}%) route XMLs failed.`
+        );
+    }
+
+    // Reassemble per-service directions in deterministic routeFiles order with sequence dedup
+    const results = {};
+    for (const svc of specialServices) {
+        const entry = { directions: [], fare: null, schedule: null };
+        const seenStopSeqs = new Set();
+
+        for (const file of svc.routeFiles) {
+            const fileData = fileDataByName.get(file);
+            if (!fileData) continue;
+
+            for (const dir of fileData.directions) {
+                const seqKey = JSON.stringify(dir.stops);
+                if (dir.stops.length > 0 && seenStopSeqs.has(seqKey)) {
+                    continue;
+                }
+                if (dir.stops.length > 0) seenStopSeqs.add(seqKey);
+                entry.directions.push(dir);
+            }
+            if (fileData.fare) entry.fare = fileData.fare;
+            if (fileData.schedule) entry.schedule = fileData.schedule;
+        }
+
+        results[svc.number] = entry;
+    }
+
+    // Attach metadata from service list.
+    // For SHUTTLEATTRACTIONS and SHUTTLEHOSPITALS, use description as key.
     // For PREMIUM services whose number starts with '-', also use description as key.
-    // For CITYDIRECT and numeric PREMIUMs, keep the service number as the key.
+    // For CITYDIRECT and numeric PREMIUMs, keep the service number as key.
     const SHUTTLE_CATEGORIES = ['SHUTTLEATTRACTIONS', 'SHUTTLEHOSPITALS'];
     const enriched = {};
     for (const svc of specialServices) {
         const isShuttle = SHUTTLE_CATEGORIES.includes(svc.category);
         const isSpecialPremium = svc.category === 'PREMIUM' && svc.number.startsWith('-');
-        const useDescriptionAsKey = (isShuttle || isSpecialPremium) && svc.description;
-        
-        const key = useDescriptionAsKey ? svc.description : svc.number;
+        const useDescriptionAsKey = Boolean((isShuttle || isSpecialPremium) && svc.description);
+
+        let key = useDescriptionAsKey ? svc.description : svc.number;
+        if (enriched[key]) {
+            const disambiguated = `${key} (${svc.number})`;
+            console.warn(`  Warning: Duplicate LTA service key "${key}"; disambiguating as "${disambiguated}"`);
+            key = disambiguated;
+        }
+
         const routeData = results[svc.number] || { directions: [], fare: null, schedule: null };
-        
+
         enriched[key] = {
-            category:    svc.category,
-            // For shuttle services the key IS the description; store number for reference.
-            // For others, store description as a separate field.
-            number:      svc.number,
+            category: svc.category,
+            number: svc.number,
             description: useDescriptionAsKey ? null : svc.description,
-            directions:  routeData.directions,
-            fare:        routeData.fare,
-            schedule:    routeData.schedule,
+            directions: routeData.directions,
+            fare: routeData.fare,
+            schedule: routeData.schedule,
         };
     }
 
@@ -289,20 +320,27 @@ async function fetchLTABusData() {
         fs.mkdirSync(RAW_DIR, { recursive: true });
     }
 
-    const stops    = await fetchLTAStops();
+    const stops = await fetchLTAStops();
     const services = await fetchLTAServices();
-    const routes   = await fetchLTARoutes(services);
+    const routes = await fetchLTARoutes(services);
 
-    fs.writeFileSync(STOPS_OUT,    JSON.stringify(stops),    'utf8');
+    atomicWriteJSON(STOPS_OUT, stops);
     console.log(`  ✓ Saved ${stops.length} stops → ${STOPS_OUT}`);
 
-    fs.writeFileSync(SERVICES_OUT, JSON.stringify(services), 'utf8');
+    atomicWriteJSON(SERVICES_OUT, services);
     console.log(`  ✓ Saved ${services.length} services → ${SERVICES_OUT}`);
 
-    fs.writeFileSync(ROUTES_OUT,   JSON.stringify(routes),   'utf8');
+    atomicWriteJSON(ROUTES_OUT, routes);
     console.log(`  ✓ Saved ${Object.keys(routes).length} special service routes → ${ROUTES_OUT}`);
 
     console.log('[LTA Website] Done.\n');
+}
+
+if (require.main === module) {
+    fetchLTABusData().catch((err) => {
+        console.error('[LTA Website] Fatal error:', err);
+        process.exit(1);
+    });
 }
 
 module.exports = { fetchLTABusData };

@@ -1,42 +1,24 @@
-const fs = require('fs');
+const cheerio = require('cheerio');
 const path = require('path');
+const { REPO_ROOT, fetchWithRetry, atomicWriteJSON } = require('./httpUtils');
 
 const XML_URL = 'https://www.lta.gov.sg/map/mrt/index.xml';
 const HTML_URL = 'https://www.lta.gov.sg/map/mrt/line_list.html';
-const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const MAX_RETRIES = 3;
-const REQUEST_TIMEOUT_MS = 20000;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const OUTPUT_FILE = path.join(REPO_ROOT, 'Data/Raw/mrt/mrt_lines_station_relation_data.json');
 
-async function fetchTextWithRetry(url) {
-    let lastError;
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-        try {
-            const response = await fetch(url, {
-                headers: { 'User-Agent': USER_AGENT },
-                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-            });
-            if (!response.ok) {
-                const err = new Error(`HTTP ${response.status} for ${url}`);
-                err.statusCode = response.status;
-                throw err;
-            }
-            return await response.text();
-        } catch (err) {
-            lastError = err;
-            const status = err && err.statusCode;
-            const retryable = !status || status === 403 || status === 429 || status >= 500;
-            if (retryable && attempt < MAX_RETRIES) {
-                const delayMs = status === 403 || status === 429 ? 10000 * attempt : 2000 * attempt;
-                await sleep(delayMs);
-                continue;
-            }
-            throw err;
-        }
-    }
-    throw lastError;
-}
-
+const FALLBACK_LINE_NAMES = {
+    EWL: 'East West Line',
+    NSL: 'North South Line',
+    NEL: 'North East Line',
+    CCL: 'Circle Line',
+    DTL: 'Downtown Line',
+    TEL: 'Thomson-East Coast Line',
+    BPL: 'Bukit Panjang LRT',
+    STL: 'Sengkang LRT',
+    PTL: 'Punggol LRT',
+    JRL: 'Jurong Region Line',
+    CRL: 'Cross Island Line',
+};
 
 function getParentLines(stationCode) {
     const prefix = stationCode.replace(/[0-9]/g, ''); // Strip numbers to get letters
@@ -48,85 +30,110 @@ function getParentLines(stationCode) {
         'DT': ['DTL'],                                 // Downtown Line
         'TE': ['TEL'],                                 // Thomson-East Coast Line
         'BP': ['BPL'],                                 // Bukit Panjang LRT
-        'ST': ['STL'],                                 // Sengkang Town Centre
+        'ST': ['STL'], 'STC': ['STL'],                 // Sengkang Town Centre
         'SE': ['STL'],                                 // Sengkang East Loop
         'SW': ['STL'],                                 // Sengkang West Loop
-        'PT': ['PTL'],                                 // Punggol Town Centre
+        'PT': ['PTL'], 'PTC': ['PTL'],                 // Punggol Town Centre
         'PE': ['PTL'],                                 // Punggol East Loop
-        'PW': ['PTL']                                  // Punggol West Loop
+        'PW': ['PTL'],                                 // Punggol West Loop
+        'JR': ['JRL'], 'JE': ['JRL'], 'JW': ['JRL'], 'JS': ['JRL'], // Jurong Region Line
+        'CR': ['CRL'], 'CP': ['CRL'],                  // Cross Island Line
     };
     return mapping[prefix] || [];
+}
+
+function ensureLine(linesMap, lineCode) {
+    if (!linesMap[lineCode]) {
+        linesMap[lineCode] = {
+            lineCode,
+            lineName: FALLBACK_LINE_NAMES[lineCode] || lineCode,
+            stations: [],
+        };
+    }
+    return linesMap[lineCode];
 }
 
 async function formStationLineRelations() {
     try {
         console.log('Fetching live data from LTA servers...');
 
-        let xmlContent = await fetchTextWithRetry(XML_URL);
-        const htmlContent = await fetchTextWithRetry(HTML_URL);
+        let xmlContent = await fetchWithRetry(XML_URL);
+        const htmlContent = await fetchWithRetry(HTML_URL);
 
         console.log('Data fetched successfully. Parsing...');
 
-        // EDGE CASE: Strip out commented future stations in the XML
+        // Strip commented future stations before XML parsing
         xmlContent = xmlContent.replace(/<!--[\s\S]*?-->/g, '');
 
-        // 1. Extract the base Lines from the HTML snippet
+        // 1. Extract the base lines from the HTML snippet using cheerio
         const linesMap = {};
-        const lineRegex = /data-id="([A-Z]{3})"[^>]*>[\s\S]*?&nbsp;([^<\n\r]+)/g;
-        let match;
+        const $html = cheerio.load(htmlContent);
+        $html('[data-id]').each((_, el) => {
+            const lineCode = ($html(el).attr('data-id') || '').trim().toUpperCase();
+            if (!/^[A-Z]{3}$/.test(lineCode)) return;
 
-        while ((match = lineRegex.exec(htmlContent)) !== null) {
-            const lineCode = match[1];
-            const lineName = match[2].trim();
+            const rawText = $html(el).text().replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+            const cleanedName = rawText.replace(new RegExp(`^${lineCode}\\b[\\s\\-–:]*`, 'i'), '').trim();
+            const lineName = cleanedName || FALLBACK_LINE_NAMES[lineCode] || lineCode;
+
             linesMap[lineCode] = {
-                lineCode: lineCode,
-                lineName: lineName,
-                stations: []
+                lineCode,
+                lineName,
+                stations: [],
             };
-        }
+        });
 
         // 2. Ensure STL and PTL are unified lines (overwrite whatever the HTML provided)
         linesMap['STL'] = { lineCode: 'STL', lineName: 'Sengkang LRT', stations: [] };
         linesMap['PTL'] = { lineCode: 'PTL', lineName: 'Punggol LRT', stations: [] };
 
-        // 3. Extract Stations from XML
-        const stationRegex = /<station id="([^"]+)" name="([^"]+)">\s*<code>([^<]+)<\/code>\s*<coordinates>([^<]*)<\/coordinates>/g;
+        // 3. Extract stations from XML using cheerio in xmlMode
+        const $xml = cheerio.load(xmlContent, { xmlMode: true });
+        const seenCodesByLine = new Map();
 
-        while ((match = stationRegex.exec(xmlContent)) !== null) {
-            const rawName = match[2];
-            const rawCode = match[3];
-            const rawCoords = match[4].trim();
+        $xml('station').each((_, el) => {
+            const $stn = $xml(el);
+            const rawName = ($stn.attr('name') || '').trim();
+            const rawCode = $stn.find('code').text().trim();
+            if (!rawName || !rawCode) return;
 
-            // Split Interchange codes (e.g., "NS24-NE6-CC1" -> ["NS24", "NE6", "CC1"])
+            // Split interchange codes (e.g., "NS24-NE6-CC1" -> ["NS24", "NE6", "CC1"])
             const individualCodes = rawCode.split('-');
 
-            individualCodes.forEach(rawStnCode => {
-                let code = rawStnCode.trim();
+            for (const rawStnCode of individualCodes) {
+                let code = rawStnCode.trim().toUpperCase();
+                if (!code) continue;
                 if (code === 'CE1') code = 'CC34';
                 else if (code === 'CE2') code = 'CC33';
 
                 const parentLines = getParentLines(code);
-
-                // Push the station to all assigned parent lines
-                parentLines.forEach(parentLine => {
-                    if (linesMap[parentLine]) {
-                        linesMap[parentLine].stations.push({
-                            code: code,
+                for (const parentLine of parentLines) {
+                    const line = ensureLine(linesMap, parentLine);
+                    let seen = seenCodesByLine.get(parentLine);
+                    if (!seen) {
+                        seen = new Set();
+                        seenCodesByLine.set(parentLine, seen);
+                    }
+                    if (!seen.has(code)) {
+                        seen.add(code);
+                        line.stations.push({
+                            code,
                             name: rawName,
                         });
                     }
-                });
-            });
+                }
+            }
+        });
+
+        // 4. Validate and save atomically
+        const finalJSON = Object.values(linesMap);
+        const totalStations = finalJSON.reduce((sum, line) => sum + line.stations.length, 0);
+        if (finalJSON.length === 0 || totalStations === 0) {
+            throw new Error(`Refusing to overwrite ${OUTPUT_FILE}: parsed ${finalJSON.length} lines and ${totalStations} stations.`);
         }
 
-        // 4. Convert mapping to final JSON array and save
-        const finalJSON = Object.values(linesMap);
-        const outputPath = './Data/Raw/mrt/mrt_lines_station_relation_data.json';
-        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-        fs.writeFileSync(outputPath, JSON.stringify(finalJSON, null, 2));
-
-        console.log('✅ Successfully extracted data and saved to mrt_lines_station_relation_data.json');
-
+        atomicWriteJSON(OUTPUT_FILE, finalJSON);
+        console.log(`✅ Successfully extracted data (${finalJSON.length} lines, ${totalStations} station entries) and saved to ${OUTPUT_FILE}`);
     } catch (error) {
         console.error('❌ An error occurred:', error.message);
         throw error;
@@ -134,5 +141,12 @@ async function formStationLineRelations() {
 }
 
 module.exports = {
-    formStationLineRelations
+    formStationLineRelations,
+};
+
+if (require.main === module) {
+    formStationLineRelations().catch((err) => {
+        console.error('[LTA Relations] Fatal error:', err.message);
+        process.exit(1);
+    });
 }

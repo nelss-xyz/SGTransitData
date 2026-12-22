@@ -20,7 +20,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build and push orphan data branch
         run: |
@@ -36,7 +36,7 @@ jobs:
 
           # Verify total byte size stays safely under jsDelivr's 50 MB limit
           TOTAL_BYTES=$(find "${STAGE_DIR}/Data/Output" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
-          TOTAL_MB=$(awk "BEGIN {printf \"%.2f\", ${TOTAL_BYTES}/1048576}")
+          TOTAL_MB=$(awk -v bytes="${TOTAL_BYTES}" 'BEGIN {printf "%.2f", bytes/1048576}')
           FILE_COUNT=$(find "${STAGE_DIR}/Data/Output" -type f | wc -l | tr -d ' ')
           echo "Slim data branch size: ${TOTAL_MB} MB across ${FILE_COUNT} files"
 
@@ -46,11 +46,17 @@ jobs:
             exit 1
           fi
 
+          # Fetch existing data branch tree hash (if it exists) to skip no-op pushes
+          OLD_TREE=""
+          if git fetch --depth=1 origin refs/heads/data:refs/remotes/origin/data >/dev/null 2>&1; then
+            OLD_TREE=$(git rev-parse --verify origin/data:Data/Output 2>/dev/null || true)
+          fi
+
           git config user.name "GitHub Actions"
           git config user.email "actions@users.noreply.github.com"
 
           git checkout --orphan data-publish-tmp
-          git rm -rf . >/dev/null 2>&1 || true
+          git rm -rf --ignore-unmatch . >/dev/null
           git clean -fdx
 
           mkdir -p Data
@@ -59,4 +65,11 @@ jobs:
 
           git add -A Data/Output
           git commit -m "Publish transit data from main (${SOURCE_SHA})"
+
+          NEW_TREE=$(git rev-parse HEAD:Data/Output)
+          if [ -n "${OLD_TREE}" ] && [ "${OLD_TREE}" = "${NEW_TREE}" ]; then
+            echo "No changes in published Data/Output tree (${NEW_TREE}); skipping force-push."
+            exit 0
+          fi
+
           git push --force origin HEAD:refs/heads/data

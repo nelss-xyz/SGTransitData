@@ -5,6 +5,8 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const MAX_LIST_ITEMS = 50;
+const MAX_PR_BODY_CHARS = 60000;
+const TRUNCATION_FOOTER = '\n\n_...summary truncated to fit GitHub PR body limit._';
 
 function readGitJSON(relPath) {
     try {
@@ -22,16 +24,49 @@ function readGitJSON(relPath) {
 function readLocalJSON(relPath) {
     const fullPath = path.resolve(__dirname, '..', relPath);
     if (!fs.existsSync(fullPath)) return null;
-    return JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+    try {
+        return JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+    } catch (err) {
+        console.warn(`[generateChangesSummary] Warning: failed to parse ${relPath}: ${err.message}`);
+        return null;
+    }
+}
+
+function canonicalStringify(val) {
+    if (val === null || typeof val !== 'object') {
+        return JSON.stringify(val);
+    }
+    if (Array.isArray(val)) {
+        return `[${val.map(canonicalStringify).join(',')}]`;
+    }
+    const keys = Object.keys(val).sort();
+    const parts = keys
+        .filter((k) => val[k] !== undefined)
+        .map((k) => `${JSON.stringify(k)}:${canonicalStringify(val[k])}`);
+    return `{${parts.join(',')}}`;
+}
+
+function escapeMd(val) {
+    return String(val ?? '')
+        .replace(/\r?\n/g, ' ')
+        .replace(/`/g, '\\`');
+}
+
+function escapeCode(val) {
+    return String(val ?? '')
+        .replace(/\r?\n/g, ' ')
+        .replace(/`/g, "'");
 }
 
 function sortServiceNumbers(a, b) {
-    const numA = parseInt(a, 10);
-    const numB = parseInt(b, 10);
+    const sa = String(a ?? '');
+    const sb = String(b ?? '');
+    const numA = parseInt(sa, 10);
+    const numB = parseInt(sb, 10);
     if (!isNaN(numA) && !isNaN(numB) && numA !== numB) return numA - numB;
     if (!isNaN(numA) && isNaN(numB)) return -1;
     if (isNaN(numA) && !isNaN(numB)) return 1;
-    return a.localeCompare(b);
+    return sa.localeCompare(sb);
 }
 
 function pushBulletList(lines, heading, items) {
@@ -46,13 +81,36 @@ function pushBulletList(lines, heading, items) {
     }
 }
 
+function isFiniteNumber(v) {
+    return typeof v === 'number' && Number.isFinite(v);
+}
+
 function coordsDiffer(a, b) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return true;
-    return a.some((val, i) => Math.abs((val || 0) - (b[i] || 0)) > 1e-6);
+    const aValid = Array.isArray(a) && a.length === 2 && isFiniteNumber(a[0]) && isFiniteNumber(a[1]);
+    const bValid = Array.isArray(b) && b.length === 2 && isFiniteNumber(b[0]) && isFiniteNumber(b[1]);
+    if (!aValid && !bValid) return false;
+    if (aValid !== bValid) return true;
+    return Math.abs(a[0] - b[0]) > 1e-6 || Math.abs(a[1] - b[1]) > 1e-6;
+}
+
+function latLngDiffer(latA, lngA, latB, lngB) {
+    const aValid = isFiniteNumber(latA) && isFiniteNumber(lngA);
+    const bValid = isFiniteNumber(latB) && isFiniteNumber(lngB);
+    if (!aValid && !bValid) return false;
+    if (aValid !== bValid) return true;
+    return Math.abs(latA - latB) > 1e-6 || Math.abs(lngA - lngB) > 1e-6;
 }
 
 function diffStops(oldStops, newStops, lines) {
-    if (!Array.isArray(oldStops) || !Array.isArray(newStops)) return false;
+    if (!Array.isArray(oldStops) && !Array.isArray(newStops)) return false;
+    if (!Array.isArray(oldStops)) {
+        lines.push('', `## Bus Stops (new file): ${newStops.length} stops`);
+        return true;
+    }
+    if (!Array.isArray(newStops)) {
+        lines.push('', `## Bus Stops (deleted file): previously ${oldStops.length} stops`);
+        return true;
+    }
 
     const oldMap = new Map(oldStops.map((s) => [s.id, s]));
     const newMap = new Map(newStops.map((s) => [s.id, s]));
@@ -62,27 +120,44 @@ function diffStops(oldStops, newStops, lines) {
     const nameChanged = [];
     const roadChanged = [];
     const locChanged = [];
+    const servicesChanged = [];
 
     for (const [id, s] of newMap) {
         const prev = oldMap.get(id);
         if (!prev) {
-            added.push(`\`${id}\` ${s.Name}`);
+            added.push(`\`${escapeCode(id)}\` ${escapeMd(s.Name)}`);
             continue;
         }
         if (prev.Name !== s.Name) {
-            nameChanged.push(`\`${id}\` ${prev.Name} ⮕ ${s.Name}`);
+            nameChanged.push(`\`${escapeCode(id)}\` ${escapeMd(prev.Name)} ⮕ ${escapeMd(s.Name)}`);
         }
         if ((prev.Road || '') !== (s.Road || '')) {
-            roadChanged.push(`\`${id}\` ${prev.Road || '(none)'} ⮕ ${s.Road || '(none)'}`);
+            roadChanged.push(
+                `\`${escapeCode(id)}\` ${escapeMd(prev.Road || '(none)')} ⮕ ${escapeMd(s.Road || '(none)')}`
+            );
         }
         if (coordsDiffer(prev.cords, s.cords)) {
-            locChanged.push(`\`${id}\` ${(prev.cords || []).join(',')} ⮕ ${(s.cords || []).join(',')}`);
+            const prevStr = Array.isArray(prev.cords) ? prev.cords.join(',') : '(none)';
+            const curStr = Array.isArray(s.cords) ? s.cords.join(',') : '(none)';
+            locChanged.push(`\`${escapeCode(id)}\` ${escapeMd(prevStr)} ⮕ ${escapeMd(curStr)}`);
+        }
+        const prevSvcs = [...(Array.isArray(prev.Services) ? prev.Services : [])].map(String).sort(sortServiceNumbers);
+        const curSvcs = [...(Array.isArray(s.Services) ? s.Services : [])].map(String).sort(sortServiceNumbers);
+        if (canonicalStringify(prevSvcs) !== canonicalStringify(curSvcs)) {
+            const prevSet = new Set(prevSvcs);
+            const curSet = new Set(curSvcs);
+            const addedSvcs = curSvcs.filter((x) => !prevSet.has(x));
+            const removedSvcs = prevSvcs.filter((x) => !curSet.has(x));
+            const parts = [];
+            if (addedSvcs.length) parts.push(`+${addedSvcs.map(escapeCode).join(', ')}`);
+            if (removedSvcs.length) parts.push(`-${removedSvcs.map(escapeCode).join(', ')}`);
+            servicesChanged.push(`\`${escapeCode(id)}\` ${escapeMd(s.Name)}: ${parts.join(' / ')}`);
         }
     }
 
     for (const [id, s] of oldMap) {
         if (!newMap.has(id)) {
-            removed.push(`\`${id}\` ${s.Name}`);
+            removed.push(`\`${escapeCode(id)}\` ${escapeMd(s.Name)}`);
         }
     }
 
@@ -92,7 +167,8 @@ function diffStops(oldStops, newStops, lines) {
         removed.length > 0 ||
         nameChanged.length > 0 ||
         roadChanged.length > 0 ||
-        locChanged.length > 0;
+        locChanged.length > 0 ||
+        servicesChanged.length > 0;
 
     if (!hasChanges) return false;
 
@@ -107,28 +183,45 @@ function diffStops(oldStops, newStops, lines) {
     pushBulletList(lines, '### Stop names changed', nameChanged);
     pushBulletList(lines, '### Stop roads changed', roadChanged);
     pushBulletList(lines, '### Stop locations changed', locChanged);
+    pushBulletList(lines, '### Stop services changed', servicesChanged);
 
     return true;
 }
 
 function diffServices(oldServices, newServices, lines) {
-    if (!oldServices || !newServices) return false;
+    if (!oldServices && !newServices) return false;
+    if (!oldServices) {
+        lines.push('', `## Bus Services (new file): ${Object.keys(newServices).length} services`);
+        return true;
+    }
+    if (!newServices) {
+        lines.push('', `## Bus Services (deleted file): previously ${Object.keys(oldServices).length} services`);
+        return true;
+    }
 
     const oldKeys = Object.keys(oldServices);
     const newKeys = Object.keys(newServices);
 
     const added = [];
     const removed = [];
+    const nameChanged = [];
+    const typeChanged = [];
     const routesChanged = [];
 
     for (const svc of newKeys.sort(sortServiceNumbers)) {
         const cur = newServices[svc];
         const prev = oldServices[svc];
         if (!prev) {
-            added.push(`\`${svc}\` ${cur.name}`);
+            added.push(`\`${escapeCode(svc)}\` ${escapeMd(cur.name)}`);
             continue;
         }
-        if (JSON.stringify(prev.routes) !== JSON.stringify(cur.routes)) {
+        if (prev.name !== cur.name) {
+            nameChanged.push(`\`${escapeCode(svc)}\` ${escapeMd(prev.name)} ⮕ ${escapeMd(cur.name)}`);
+        }
+        if (prev.type !== cur.type) {
+            typeChanged.push(`\`${escapeCode(svc)}\` ${escapeMd(prev.type)} ⮕ ${escapeMd(cur.type)}`);
+        }
+        if (canonicalStringify(prev.routes) !== canonicalStringify(cur.routes)) {
             const oldSet = new Set((prev.routes || []).flat());
             const newSet = new Set((cur.routes || []).flat());
             let addedStops = 0;
@@ -140,13 +233,13 @@ function diffServices(oldServices, newServices, lines) {
             if (addedStops) parts.push(`+${addedStops}`);
             if (removedStops) parts.push(`-${removedStops}`);
             const detail = parts.length ? parts.join(', ') : 'order/directions updated';
-            routesChanged.push(`\`${svc}\` ${cur.name}: ${detail}`);
+            routesChanged.push(`\`${escapeCode(svc)}\` ${escapeMd(cur.name)}: ${detail}`);
         }
     }
 
     for (const svc of oldKeys.sort(sortServiceNumbers)) {
         if (!newServices[svc]) {
-            removed.push(`\`${svc}\` ${oldServices[svc].name}`);
+            removed.push(`\`${escapeCode(svc)}\` ${escapeMd(oldServices[svc].name)}`);
         }
     }
 
@@ -154,6 +247,8 @@ function diffServices(oldServices, newServices, lines) {
         oldKeys.length !== newKeys.length ||
         added.length > 0 ||
         removed.length > 0 ||
+        nameChanged.length > 0 ||
+        typeChanged.length > 0 ||
         routesChanged.length > 0;
 
     if (!hasChanges) return false;
@@ -166,21 +261,31 @@ function diffServices(oldServices, newServices, lines) {
 
     pushBulletList(lines, '### Services added', added);
     pushBulletList(lines, '### Services removed', removed);
+    pushBulletList(lines, '### Service names changed', nameChanged);
+    pushBulletList(lines, '### Service types changed', typeChanged);
     pushBulletList(lines, '### Bus Stop Changes To Routes', routesChanged);
 
     return true;
 }
 
 function diffRouteLines(oldRouteLines, newRouteLines, newServices, lines) {
-    if (!oldRouteLines || !newRouteLines) return false;
+    if (!oldRouteLines && !newRouteLines) return false;
+    if (!oldRouteLines) {
+        lines.push('', `## Bus Route Lines (new file): ${Object.keys(newRouteLines).length} services`);
+        return true;
+    }
+    if (!newRouteLines) {
+        lines.push('', `## Bus Route Lines (deleted file): previously ${Object.keys(oldRouteLines).length} services`);
+        return true;
+    }
 
     const allSvcs = new Set([...Object.keys(oldRouteLines), ...Object.keys(newRouteLines)]);
     const changed = [];
 
     for (const svc of [...allSvcs].sort(sortServiceNumbers)) {
-        if (JSON.stringify(oldRouteLines[svc]) !== JSON.stringify(newRouteLines[svc])) {
-            const name = newServices && newServices[svc] ? ` ${newServices[svc].name}` : '';
-            changed.push(`\`${svc}\`${name}`);
+        if (canonicalStringify(oldRouteLines[svc]) !== canonicalStringify(newRouteLines[svc])) {
+            const name = newServices && newServices[svc] ? ` ${escapeMd(newServices[svc].name)}` : '';
+            changed.push(`\`${escapeCode(svc)}\`${name}`);
         }
     }
 
@@ -193,17 +298,36 @@ function diffRouteLines(oldRouteLines, newRouteLines, newServices, lines) {
 function groupFirstLastByService(flObj) {
     const byService = new Map();
     for (const stopCode of Object.keys(flObj).sort()) {
-        for (const entry of flObj[stopCode]) {
+        const entries = Array.isArray(flObj[stopCode]) ? flObj[stopCode] : [];
+        for (const entry of entries) {
+            if (!entry || entry.serviceNo == null) continue;
             const svc = entry.serviceNo;
             if (!byService.has(svc)) byService.set(svc, []);
             byService.get(svc).push([stopCode, entry]);
         }
     }
+    for (const list of byService.values()) {
+        list.sort((a, b) => {
+            if (a[0] !== b[0]) return String(a[0]).localeCompare(String(b[0]));
+            const dirA = Number(a[1].direction ?? 0);
+            const dirB = Number(b[1].direction ?? 0);
+            if (dirA !== dirB) return dirA - dirB;
+            return String(a[1].label ?? '').localeCompare(String(b[1].label ?? ''));
+        });
+    }
     return byService;
 }
 
 function diffFirstLastTimings(oldFL, newFL, lines) {
-    if (!oldFL || !newFL) return false;
+    if (!oldFL && !newFL) return false;
+    if (!oldFL) {
+        lines.push('', `## First / Last Bus Timings (new file): ${Object.keys(newFL).length} stops`);
+        return true;
+    }
+    if (!newFL) {
+        lines.push('', `## First / Last Bus Timings (deleted file): previously ${Object.keys(oldFL).length} stops`);
+        return true;
+    }
 
     const oldBySvc = groupFirstLastByService(oldFL);
     const newBySvc = groupFirstLastByService(newFL);
@@ -211,7 +335,7 @@ function diffFirstLastTimings(oldFL, newFL, lines) {
     const affected = [];
 
     for (const svc of [...allSvcs].sort(sortServiceNumbers)) {
-        if (JSON.stringify(oldBySvc.get(svc) || null) !== JSON.stringify(newBySvc.get(svc) || null)) {
+        if (canonicalStringify(oldBySvc.get(svc) || null) !== canonicalStringify(newBySvc.get(svc) || null)) {
             affected.push(svc);
         }
     }
@@ -219,48 +343,74 @@ function diffFirstLastTimings(oldFL, newFL, lines) {
     if (affected.length === 0) return false;
 
     lines.push('', `## First / Last Bus Timings Changed (${affected.length} services)`, '');
-    const shown = affected.slice(0, 100).map((s) => `\`${s}\``).join(', ');
+    const shown = affected.slice(0, 100).map((s) => `\`${escapeCode(s)}\``).join(', ');
     const suffix = affected.length > 100 ? `, *...and ${affected.length - 100} more*` : '';
     lines.push(`Affected services: ${shown}${suffix}`);
     return true;
 }
 
-function diffMRT(oldMRT, newMRT, lines) {
-    if (!oldMRT || !newMRT) return false;
+function stationKey(stn) {
+    if (Array.isArray(stn.codes) && stn.codes.length > 0) {
+        return [...stn.codes].map(String).sort().join('/');
+    }
+    return String(stn.name ?? '');
+}
 
-    const oldStations = new Map((oldMRT.stations || []).map((s) => [s.name, s]));
-    const newStations = new Map((newMRT.stations || []).map((s) => [s.name, s]));
+function diffMRT(oldMRT, newMRT, lines) {
+    if (!oldMRT && !newMRT) return false;
+    if (!oldMRT) {
+        const sc = Array.isArray(newMRT.stations) ? newMRT.stations.length : 0;
+        const lc = Array.isArray(newMRT.lines) ? newMRT.lines.length : 0;
+        lines.push('', `## MRT / LRT Data (new file): ${sc} stations, ${lc} lines`);
+        return true;
+    }
+    if (!newMRT) {
+        const sc = Array.isArray(oldMRT.stations) ? oldMRT.stations.length : 0;
+        const lc = Array.isArray(oldMRT.lines) ? oldMRT.lines.length : 0;
+        lines.push('', `## MRT / LRT Data (deleted file): previously ${sc} stations, ${lc} lines`);
+        return true;
+    }
+
+    const oldStations = new Map((oldMRT.stations || []).map((s) => [stationKey(s), s]));
+    const newStations = new Map((newMRT.stations || []).map((s) => [stationKey(s), s]));
 
     const addedStations = [];
     const removedStations = [];
     const updatedStations = [];
 
-    for (const [name, stn] of newStations) {
-        const prev = oldStations.get(name);
+    for (const [key, stn] of newStations) {
+        const prev = oldStations.get(key);
+        const codesStr = escapeMd((stn.codes || []).join('/'));
+        const nameStr = escapeMd(stn.name);
         if (!prev) {
-            addedStations.push(`**${name}** (${(stn.codes || []).join('/')})`);
+            addedStations.push(`**${nameStr}** (${codesStr})`);
             continue;
         }
         const diffs = [];
-        if (JSON.stringify(prev.codes) !== JSON.stringify(stn.codes)) diffs.push('codes');
-        if (JSON.stringify(prev.trainFirstLastData) !== JSON.stringify(stn.trainFirstLastData)) diffs.push('timings');
-        if (JSON.stringify(prev.exits) !== JSON.stringify(stn.exits)) diffs.push('exits');
-        if (JSON.stringify(prev.amenities) !== JSON.stringify(stn.amenities)) diffs.push('amenities');
-        if (JSON.stringify(prev.boundaries) !== JSON.stringify(stn.boundaries)) diffs.push('boundaries');
-        if (
-            Math.abs((prev.latitude || 0) - (stn.latitude || 0)) > 1e-6 ||
-            Math.abs((prev.longitude || 0) - (stn.longitude || 0)) > 1e-6
-        ) {
+        if (prev.name !== stn.name) diffs.push('name');
+        if ((prev['name-chinese'] || '') !== (stn['name-chinese'] || '')) diffs.push('name-chinese');
+        if ((prev['name-tamil'] || '') !== (stn['name-tamil'] || '')) diffs.push('name-tamil');
+        if (Boolean(prev.exitDataApproximate) !== Boolean(stn.exitDataApproximate)) {
+            diffs.push('exitDataApproximate');
+        }
+        if (canonicalStringify(prev.codes) !== canonicalStringify(stn.codes)) diffs.push('codes');
+        if (canonicalStringify(prev.trainFirstLastData) !== canonicalStringify(stn.trainFirstLastData)) {
+            diffs.push('timings');
+        }
+        if (canonicalStringify(prev.exits) !== canonicalStringify(stn.exits)) diffs.push('exits');
+        if (canonicalStringify(prev.amenities) !== canonicalStringify(stn.amenities)) diffs.push('amenities');
+        if (canonicalStringify(prev.boundaries) !== canonicalStringify(stn.boundaries)) diffs.push('boundaries');
+        if (latLngDiffer(prev.latitude, prev.longitude, stn.latitude, stn.longitude)) {
             diffs.push('coordinates');
         }
         if (diffs.length > 0) {
-            updatedStations.push(`**${name}** (${diffs.join(', ')})`);
+            updatedStations.push(`**${nameStr}** (${diffs.join(', ')})`);
         }
     }
 
-    for (const [name, stn] of oldStations) {
-        if (!newStations.has(name)) {
-            removedStations.push(`**${name}** (${(stn.codes || []).join('/')})`);
+    for (const [key, stn] of oldStations) {
+        if (!newStations.has(key)) {
+            removedStations.push(`**${escapeMd(stn.name)}** (${escapeMd((stn.codes || []).join('/'))})`);
         }
     }
 
@@ -271,20 +421,23 @@ function diffMRT(oldMRT, newMRT, lines) {
     for (const [code, line] of newLines) {
         const prev = oldLines.get(code);
         if (!prev) {
-            updatedLines.push(`Added \`${code}\` ${line.name}`);
+            updatedLines.push(`Added \`${escapeCode(code)}\` ${escapeMd(line.name)}`);
             continue;
         }
         const diffs = [];
-        if (JSON.stringify(prev.stations) !== JSON.stringify(line.stations)) diffs.push('stations');
-        if (JSON.stringify(prev.polyline) !== JSON.stringify(line.polyline)) diffs.push('polyline');
+        if (prev.name !== line.name) diffs.push('name');
+        if (prev.lineColor !== line.lineColor) diffs.push('lineColor');
+        if (prev.type !== line.type) diffs.push('type');
+        if (canonicalStringify(prev.stations) !== canonicalStringify(line.stations)) diffs.push('stations');
+        if (canonicalStringify(prev.polyline) !== canonicalStringify(line.polyline)) diffs.push('polyline');
         if (diffs.length > 0) {
-            updatedLines.push(`\`${code}\` ${line.name} (${diffs.join(', ')})`);
+            updatedLines.push(`\`${escapeCode(code)}\` ${escapeMd(line.name)} (${diffs.join(', ')})`);
         }
     }
 
     for (const [code, line] of oldLines) {
         if (!newLines.has(code)) {
-            updatedLines.push(`Removed \`${code}\` ${line.name}`);
+            updatedLines.push(`Removed \`${escapeCode(code)}\` ${escapeMd(line.name)}`);
         }
     }
 
@@ -308,6 +461,12 @@ function diffMRT(oldMRT, newMRT, lines) {
     pushBulletList(lines, '### Lines changed', updatedLines);
 
     return true;
+}
+
+function capBody(text) {
+    if (text.length <= MAX_PR_BODY_CHARS) return text;
+    const limit = MAX_PR_BODY_CHARS - TRUNCATION_FOOTER.length;
+    return text.slice(0, limit) + TRUNCATION_FOOTER;
 }
 
 function main() {
@@ -342,7 +501,7 @@ function main() {
         lines.push('', '_Output files changed (no structured diff detected)._');
     }
 
-    console.log(lines.join('\n'));
+    console.log(capBody(lines.join('\n')));
 }
 
 if (require.main === module) {

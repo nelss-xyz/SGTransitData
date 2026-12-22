@@ -8,7 +8,11 @@ const { fetchSgrailMRTData } = require('./fetchSgrailMRTData');
 const { parseLTASpatialData } = require('./parseLTASpatialData');
 var polyline = require('@mapbox/polyline');
 const { formStationLineRelations } = require('./getLine-StationRelationsLTA');
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
+
+const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const RAW_MRT_DIR = path.join(PROJECT_ROOT, 'Data/Raw/mrt');
+const OUTPUT_MRT_DIR = path.join(PROJECT_ROOT, 'Data/Output/mrt');
 
 const testingMode = process.env.TESTING_MODE === 'true';
 
@@ -24,22 +28,11 @@ const officialLineColors = {
     'CCL': '#FA9E0D',
     'DTL': '#005EC4',
     'TEL': '#9D5B25',
+    'JRL': '#0099AA',
+    'CRL': '#97C616',
     'BPL': '#748477',
     'STL': '#748477',
     'PTL': '#748477',
-};
-
-// Map from station code prefix → line code
-const prefixToLineCode = {
-    'EW': 'EWL', 'CG': 'EWL',
-    'NS': 'NSL',
-    'NE': 'NEL',
-    'CC': 'CCL', 'CE': 'CCL',
-    'DT': 'DTL',
-    'TE': 'TEL',
-    'BP': 'BPL',
-    'ST': 'STL', 'SE': 'STL', 'SW': 'STL', 'STC': 'STL',
-    'PT': 'PTL', 'PE': 'PTL', 'PW': 'PTL', 'PTC': 'PTL', 'CP': 'PTL',
 };
 
 const lineCodeToName = {
@@ -49,9 +42,20 @@ const lineCodeToName = {
     'CCL': 'Circle Line',
     'DTL': 'Downtown Line',
     'TEL': 'Thomson-East Coast Line',
+    'JRL': 'Jurong Region Line',
+    'CRL': 'Cross Island Line',
     'BPL': 'Bukit Panjang LRT',
     'STL': 'Sengkang LRT',
     'PTL': 'Punggol LRT',
+};
+
+const LRT_PREFIXES = new Set(['BP', 'ST', 'SE', 'SW', 'STC', 'PT', 'PE', 'PW', 'PTC']);
+
+const SG_BOUNDS = {
+    minLat: 1.15,
+    maxLat: 1.48,
+    minLon: 103.58,
+    maxLon: 104.10,
 };
 
 function normalizeStationCode(code) {
@@ -62,16 +66,192 @@ function normalizeStationCode(code) {
     return trimmed;
 }
 
-function getLineCodeForStationCode(code) {
-    const prefix = code.replace(/[0-9]/g, '');
-    return prefixToLineCode[prefix] || null;
+function isLrtOnlyStation(codes) {
+    if (!Array.isArray(codes) || codes.length === 0) return false;
+    return codes.every(code => LRT_PREFIXES.has(String(code).replace(/[0-9]/g, '').toUpperCase()));
+}
+
+function decodeHtmlEntities(str) {
+    if (!str || typeof str !== 'string') return '';
+    return str
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/g, "'");
+}
+
+function normalizeExitName(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    let name = decodeHtmlEntities(raw).trim().replace(/\s+/g, ' ');
+    name = name.replace(/^(LRT|MRT)\s+/i, '');
+    if (/^exit\s+/i.test(name)) {
+        name = 'Exit ' + name.replace(/^exit\s+/i, '').trim();
+    } else if (
+        /^[A-Za-z0-9]{1,3}$/.test(name) ||
+        /^[A-Za-z0-9]+\/[A-Za-z0-9]+$/.test(name) ||
+        /^[A-Za-z0-9]+&[A-Za-z0-9]+$/.test(name)
+    ) {
+        name = 'Exit ' + name;
+    }
+    return name;
+}
+
+function mergeLandmarks(...lists) {
+    const seen = new Set();
+    const merged = [];
+    for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const raw of list) {
+            if (typeof raw !== 'string') continue;
+            const cleaned = decodeHtmlEntities(raw).trim();
+            if (!cleaned) continue;
+            const key = cleaned.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                merged.push(cleaned);
+            }
+        }
+    }
+    return merged;
+}
+
+function cleanTowards(towards) {
+    if (!towards || typeof towards !== 'string') return '';
+    let s = decodeHtmlEntities(towards)
+        .replace(/\u00a0/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    s = s.replace(/^(?:(?:first\/last|first|last)\s+train(?:\s+service)?(?:\s+terminating\s+at|\s+towards|\s+to)?|towards|to)\s+/i, '');
+    s = s.replace(/\b[A-Z]{2,3}\d+\b/g, ' ');
+    s = s.replace(/\s+via\s+.*$/i, '');
+    s = s.replace(/\bharbour\s+front\b/gi, 'HarbourFront');
+    return s.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeTowards(towards) {
+    const cleaned = cleanTowards(towards);
+    if (!cleaned) return '';
+    return cleaned
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '');
+}
+
+function isValidOperatorDirection(rawTowards, canonicalStationNames) {
+    if (!rawTowards || typeof rawTowards !== 'string') return false;
+    const trimmed = decodeHtmlEntities(rawTowards)
+        .replace(/\u00a0/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!trimmed) return false;
+    if (/^P\d+\s*\(Platform\s+\d+\)$/i.test(trimmed)) return false;
+    if (/\bBound\b/i.test(trimmed)) return false;
+    if (/\(To\s+[A-Z]{2,4}\)/i.test(trimmed)) return false;
+
+    const cleaned = cleanTowards(trimmed);
+    if (!cleaned) return false;
+    if (/\b(East|West)\s+Loop\b/i.test(cleaned)) return true;
+
+    const norm = normalizeTowards(cleaned);
+    return Boolean(norm && canonicalStationNames && canonicalStationNames.has(norm));
+}
+
+function normalizeDayLabel(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    return raw
+        .replace(/\u00a0/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\bMon\s*-\s*Fri\b/gi, 'Mon - Fri');
+}
+
+function cleanTimeString(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    let s = raw
+        .replace(/\u00a0/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    // Strip redundant "Hrs" before optional parentheticals or at end of string
+    s = s.replace(/\s*\bhrs?\.?(?=\s*(?:\(|$))/gi, '');
+    // Close any unclosed parenthesis
+    const openCount = (s.match(/\(/g) || []).length;
+    const closeCount = (s.match(/\)/g) || []).length;
+    if (openCount > closeCount) {
+        s += ')'.repeat(openCount - closeCount);
+    }
+    return s.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeTimingEntries(entries) {
+    if (!Array.isArray(entries)) return [];
+    const normalized = [];
+    for (const entry of entries) {
+        if (!entry) continue;
+        const day = normalizeDayLabel(entry.day);
+        const time = cleanTimeString(entry.time);
+        if (day && time) {
+            normalized.push({ day, time });
+        }
+    }
+    return normalized;
+}
+
+function hasTrainTimes(dir) {
+    if (!dir) return false;
+    const hasFirst = Array.isArray(dir.firstTrain) && dir.firstTrain.length > 0;
+    const hasLast = Array.isArray(dir.lastTrain) && dir.lastTrain.length > 0;
+    return hasFirst || hasLast;
+}
+
+function isValidSGCoord(lat, lon) {
+    return (
+        typeof lat === 'number' &&
+        typeof lon === 'number' &&
+        Number.isFinite(lat) &&
+        Number.isFinite(lon) &&
+        lat >= SG_BOUNDS.minLat &&
+        lat <= SG_BOUNDS.maxLat &&
+        lon >= SG_BOUNDS.minLon &&
+        lon <= SG_BOUNDS.maxLon
+    );
+}
+
+function toFiniteFloat(value) {
+    const num = Number(value);
+    return Number.isFinite(num) ? num : 0;
+}
+
+function normalizeCoords(coords) {
+    if (!Array.isArray(coords) || coords.length < 2) return [];
+    const lat = Number(coords[0]);
+    const lon = Number(coords[1]);
+    return isValidSGCoord(lat, lon) ? [lat, lon] : [];
+}
+
+function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findOsmStationMatch(osmStations, codes, name) {
+    const normalizedCodes = new Set(
+        (codes || []).map(normalizeStationCode).filter(Boolean).map(c => c.toUpperCase())
+    );
+    const lowerName = (name || '').trim().toLowerCase();
+    return osmStations.find(s => {
+        const refMatch = s.ref && s.ref.split(';')
+            .map(r => normalizeStationCode(r))
+            .filter(Boolean)
+            .some(r => normalizedCodes.has(r.toUpperCase()));
+        const exactNameMatch = s.name && lowerName && s.name.trim().toLowerCase() === lowerName;
+        return refMatch || exactNameMatch;
+    }) || null;
 }
 
 // ─── Entry Point ─────────────────────────────────────────────────────────────
 
 async function runMRTPipeline() {
-    fs.mkdirSync('./Data/Raw/mrt', { recursive: true });
-    fs.mkdirSync('./Data/Output/mrt', { recursive: true });
+    fs.mkdirSync(RAW_MRT_DIR, { recursive: true });
+    fs.mkdirSync(OUTPUT_MRT_DIR, { recursive: true });
 
     if (!testingMode) {
         // Spatial data must be fetched first because fetchOperatorMRTData reads lta_spatial_data.json
@@ -95,7 +275,7 @@ if (require.main === module) {
 }
 
 
-// ─── Main Parser ─────────────────────────────────────────────────────────────
+// ─── Geometry & Spatial Helpers ──────────────────────────────────────────────
 
 /**
  * Calculate distance between two coordinates in meters.
@@ -113,142 +293,551 @@ function haversineDistance(lat1, lon1, lat2, lon2) {
     return R * c;
 }
 
+function pointInPolygon(lat, lon, polygon) {
+    let inside = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+        const yi = polygon[i][0], xi = polygon[i][1];
+        const yj = polygon[j][0], xj = polygon[j][1];
+        const intersect = ((yi > lat) !== (yj > lat)) &&
+            (lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+function distanceToSegmentMeters(lat, lon, a, b) {
+    const lat1 = a[0], lon1 = a[1];
+    const lat2 = b[0], lon2 = b[1];
+    if (lat1 === lat2 && lon1 === lon2) {
+        return haversineDistance(lat, lon, lat1, lon1);
+    }
+
+    // Local equirectangular projection (accurate for Singapore over short distances)
+    const cosLat = Math.cos((lat * Math.PI) / 180);
+    const dx = (lon2 - lon1) * cosLat;
+    const dy = lat2 - lat1;
+    const px = (lon - lon1) * cosLat;
+    const py = lat - lat1;
+    const lenSq = dx * dx + dy * dy;
+    let t = lenSq > 0 ? (px * dx + py * dy) / lenSq : 0;
+    t = Math.max(0, Math.min(1, t));
+
+    const projLat = lat1 + t * (lat2 - lat1);
+    const projLon = lon1 + t * (lon2 - lon1);
+    return haversineDistance(lat, lon, projLat, projLon);
+}
+
+/**
+ * Returns the minimum distance in meters from (lat, lon) to the station's
+ * boundary polygon edges/vertices (0 if inside a polygon), or to its centroid
+ * when the station has no boundary polygons.
+ */
+function distanceToStation(lat, lon, stationGeom) {
+    const boundaries = stationGeom && Array.isArray(stationGeom.boundaries)
+        ? stationGeom.boundaries
+        : [];
+
+    if (boundaries.length > 0) {
+        let minDist = Infinity;
+        for (const poly of boundaries) {
+            if (!Array.isArray(poly) || poly.length === 0) continue;
+            if (poly.length >= 3 && pointInPolygon(lat, lon, poly)) {
+                return 0;
+            }
+            if (poly.length === 1) {
+                const d = haversineDistance(lat, lon, poly[0][0], poly[0][1]);
+                if (d < minDist) minDist = d;
+                continue;
+            }
+            for (let i = 0; i < poly.length; i++) {
+                const a = poly[i];
+                const b = poly[(i + 1) % poly.length];
+                const d = distanceToSegmentMeters(lat, lon, a, b);
+                if (d < minDist) minDist = d;
+            }
+        }
+        if (Number.isFinite(minDist)) return minDist;
+    }
+
+    if (stationGeom && isValidSGCoord(stationGeom.lat, stationGeom.lon)) {
+        return haversineDistance(lat, lon, stationGeom.lat, stationGeom.lon);
+    }
+
+    return Infinity;
+}
+
+/**
+ * Globally pre-assigns every OSM subway_entrance to at most ONE station.
+ * Uses boundary/centroid distance (<=250m from boundary, <=300m from centroid),
+ * breaking near-ties (<=25m) using explicit station-name mention in rawName.
+ */
+function assignOsmEntrancesToStations(osmEntrances, stationGeoms) {
+    const assigned = new Map();
+    const NEAR_TIE_METERS = 25;
+
+    for (const entrance of osmEntrances) {
+        if (!entrance || !isValidSGCoord(entrance.lat, entrance.lon)) continue;
+
+        let minDist = Infinity;
+        const candidates = [];
+
+        for (const geom of stationGeoms) {
+            const dist = distanceToStation(entrance.lat, entrance.lon, geom);
+            if (!Number.isFinite(dist)) continue;
+            const maxDist = geom.hasBoundaries ? 250 : 300;
+            if (dist <= maxDist) {
+                candidates.push({ geom, dist });
+                if (dist < minDist) minDist = dist;
+            }
+        }
+
+        if (candidates.length === 0) continue;
+
+        const nearTies = candidates.filter(c => c.dist <= minDist + NEAR_TIE_METERS);
+        let chosen = nearTies[0];
+
+        if (nearTies.length > 1) {
+            const rawName = (entrance.rawName || '').toLowerCase();
+            if (rawName) {
+                const nameMatches = nearTies.filter(c => c.geom.nameRegex && c.geom.nameRegex.test(rawName));
+                if (nameMatches.length > 0) {
+                    nameMatches.sort((a, b) => {
+                        if (b.geom.name.length !== a.geom.name.length) {
+                            return b.geom.name.length - a.geom.name.length;
+                        }
+                        return a.dist - b.dist;
+                    });
+                    chosen = nameMatches[0];
+                } else {
+                    nearTies.sort((a, b) => a.dist - b.dist);
+                    chosen = nearTies[0];
+                }
+            } else {
+                nearTies.sort((a, b) => a.dist - b.dist);
+                chosen = nearTies[0];
+            }
+        }
+
+        const key = chosen.geom.key;
+        if (!assigned.has(key)) assigned.set(key, []);
+        assigned.get(key).push({
+            ...entrance,
+            distanceToStation: chosen.dist,
+        });
+    }
+
+    return assigned;
+}
+
+
+// ─── Exit Builder & Collision Resolution ─────────────────────────────────────
+
+function buildStationExits({ spatialExits, operatorExits, ltaExits, assignedOsmEntrances, stationGeom, codes }) {
+    const lrtOnly = isLrtOnlyStation(codes);
+    const hasSpatialExits = Array.isArray(spatialExits) && spatialExits.length > 0;
+    const rawExits = [];
+
+    // Pre-compute which normalized exit names have colliding opposite-mode spatial exits
+    const spatialModesByKey = new Map();
+    if (hasSpatialExits) {
+        for (const spatialExit of spatialExits) {
+            const normName = normalizeExitName(spatialExit.exitCode);
+            const key = normName.toLowerCase();
+            if (!key) continue;
+            if (!spatialModesByKey.has(key)) {
+                spatialModesByKey.set(key, { hasMrt: false, hasLrt: false });
+            }
+            const entry = spatialModesByKey.get(key);
+            if (spatialExit.isLrt === true) entry.hasLrt = true;
+            else if (spatialExit.isLrt === false) entry.hasMrt = true;
+        }
+    }
+
+    // 1. Add exits from spatial data and attach operator (or LTA fallback) landmarks
+    if (hasSpatialExits) {
+        for (const spatialExit of spatialExits) {
+            const exitName = normalizeExitName(spatialExit.exitCode);
+            const exitKey = exitName.toLowerCase();
+            const isLrt = typeof spatialExit.isLrt === 'boolean'
+                ? spatialExit.isLrt
+                : (lrtOnly ? true : undefined);
+            const modes = spatialModesByKey.get(exitKey);
+            const hasOppositeMode = !!(modes && modes.hasMrt && modes.hasLrt);
+
+            let matchedOp = null;
+            if (typeof isLrt === 'boolean') {
+                matchedOp = operatorExits.find(e => e.exitKey === exitKey && e.isLrt === isLrt) || null;
+            }
+            if (!matchedOp) {
+                matchedOp = operatorExits.find(e =>
+                    e.exitKey === exitKey &&
+                    (typeof e.isLrt !== 'boolean' || !hasOppositeMode)
+                ) || null;
+            }
+
+            let landmarks = matchedOp ? mergeLandmarks(matchedOp.landmarks) : [];
+            if (landmarks.length === 0) {
+                const matchedLta = ltaExits.find(e => e.exitKey === exitKey);
+                if (matchedLta) {
+                    landmarks = mergeLandmarks(matchedLta.landmarks);
+                }
+            }
+
+            rawExits.push({
+                exitName,
+                coordinates: normalizeCoords(spatialExit.coordinates),
+                landmarks,
+                isLrt,
+                fromSpatial: true,
+            });
+        }
+    }
+
+    // 2. Add scraped exits (operator + LTA) missing from spatial data
+    for (const scrapedExit of [...operatorExits, ...ltaExits]) {
+        const exitName = scrapedExit.exitName;
+        const exitKey = scrapedExit.exitKey;
+        if (!exitKey) continue;
+
+        const scrapedIsLrt = typeof scrapedExit.isLrt === 'boolean'
+            ? scrapedExit.isLrt
+            : (lrtOnly ? true : undefined);
+
+        const exists = rawExits.some(e => {
+            if (e.exitName.toLowerCase() !== exitKey) return false;
+            if (typeof scrapedIsLrt === 'boolean' && typeof e.isLrt === 'boolean') {
+                return e.isLrt === scrapedIsLrt;
+            }
+            return true;
+        });
+
+        if (!exists) {
+            rawExits.push({
+                exitName,
+                coordinates: [],
+                landmarks: mergeLandmarks(scrapedExit.landmarks),
+                isLrt: scrapedIsLrt,
+            });
+        }
+    }
+
+    // 3. Patch empty coordinates from this station's assigned OSM entrances ONLY
+    const osmForStation = assignedOsmEntrances || [];
+    for (const exit of rawExits) {
+        if (!exit.coordinates || exit.coordinates.length === 0) {
+            const exitKey = exit.exitName.toLowerCase();
+            const match = osmForStation.find(e => {
+                const osmExitName = normalizeExitName(e.ref || e.name || '');
+                return osmExitName.toLowerCase() === exitKey;
+            });
+            if (match) {
+                exit.coordinates = normalizeCoords([match.lat, match.lon]);
+            }
+        }
+    }
+
+    // 4. Append OSM-only exits ONLY if station has 0 LTA spatial exits,
+    //    OR it's a clean exit code not already present and within 120m of station boundary/centroid
+    for (const osmExit of osmForStation) {
+        const osmExitName = normalizeExitName(osmExit.ref || osmExit.name || '');
+        const osmKey = osmExitName.toLowerCase();
+        if (!osmKey) continue;
+
+        const alreadyPresent = rawExits.some(e => e.exitName.toLowerCase() === osmKey);
+        if (alreadyPresent) continue;
+
+        const isCleanExitCode = /^Exit [A-Z0-9]+$/i.test(osmExitName);
+        const dist = typeof osmExit.distanceToStation === 'number'
+            ? osmExit.distanceToStation
+            : distanceToStation(osmExit.lat, osmExit.lon, stationGeom);
+
+        if (!hasSpatialExits || (isCleanExitCode && dist <= 120)) {
+            rawExits.push({
+                exitName: osmExitName,
+                coordinates: normalizeCoords([osmExit.lat, osmExit.lon]),
+                landmarks: [],
+                isLrt: lrtOnly ? true : undefined,
+            });
+        }
+    }
+
+    // 5. Filter to valid "Exit " entries, resolve MRT+LRT collisions, and deduplicate
+    const grouped = new Map();
+    for (const e of rawExits) {
+        const exitName = normalizeExitName(e.exitName);
+        if (!exitName.toLowerCase().startsWith('exit ')) continue;
+        const key = exitName.toLowerCase();
+        if (!grouped.has(key)) grouped.set(key, []);
+        grouped.get(key).push({
+            exitName,
+            coordinates: normalizeCoords(e.coordinates),
+            landmarks: mergeLandmarks(e.landmarks),
+            isLrt: e.isLrt,
+            fromSpatial: Boolean(e.fromSpatial),
+        });
+    }
+
+    const mergeGroup = (items, stationType) => {
+        const firstValidCoords = items.find(i => i.coordinates && i.coordinates.length === 2);
+        const exitObj = {
+            exitName: items[0].exitName,
+            coordinates: firstValidCoords ? firstValidCoords.coordinates : [],
+            landmarks: mergeLandmarks(...items.map(i => i.landmarks)),
+        };
+        if (stationType) {
+            exitObj.stationType = stationType;
+        }
+        return exitObj;
+    };
+
+    const finalExits = [];
+    for (const group of grouped.values()) {
+        const spatialMrt = group.filter(e => e.fromSpatial && e.isLrt === false);
+        const spatialLrt = group.filter(e => e.fromSpatial && e.isLrt === true);
+        if (spatialMrt.length > 0 && spatialLrt.length > 0) {
+            const mrtItems = group.filter(e => e.isLrt === false);
+            const lrtItems = group.filter(e => e.isLrt === true);
+            finalExits.push(mergeGroup(mrtItems, 'MRT'));
+            finalExits.push(mergeGroup(lrtItems, 'LRT'));
+        } else {
+            finalExits.push(mergeGroup(group));
+        }
+    }
+
+    // 6. Drop redundant coordinate-less composite exits when all constituent exits already exist
+    const existingExitKeys = new Set(finalExits.map(e => e.exitName.toLowerCase()));
+    const dedupedExits = [];
+    const droppedCompositeExits = [];
+
+    for (const exit of finalExits) {
+        const hasCoords = Array.isArray(exit.coordinates) && exit.coordinates.length === 2;
+        const compositeMatch = !hasCoords
+            ? exit.exitName.match(/^Exit\s+([A-Z0-9]+(?:\s*[&\/]\s*[A-Z0-9]+)+)$/i)
+            : null;
+
+        if (compositeMatch) {
+            const parts = compositeMatch[1].split(/\s*[&\/]\s*/).map(p => p.trim()).filter(Boolean);
+            const constituentKeys = parts.map(p => `exit ${p.toLowerCase()}`);
+            if (parts.length >= 2 && constituentKeys.every(k => existingExitKeys.has(k))) {
+                droppedCompositeExits.push({ exit, constituentKeys: new Set(constituentKeys) });
+                continue;
+            }
+        }
+        dedupedExits.push(exit);
+    }
+
+    for (const { exit: compExit, constituentKeys } of droppedCompositeExits) {
+        if (!compExit.landmarks || compExit.landmarks.length === 0) continue;
+        for (const target of dedupedExits) {
+            if (constituentKeys.has(target.exitName.toLowerCase())) {
+                target.landmarks = mergeLandmarks(target.landmarks, compExit.landmarks);
+            }
+        }
+    }
+
+    dedupedExits.sort((a, b) => {
+        const cmp = a.exitName.localeCompare(b.exitName, undefined, { numeric: true });
+        if (cmp !== 0) return cmp;
+        const order = { MRT: 0, LRT: 1 };
+        const aOrder = a.stationType ? (order[a.stationType] ?? 2) : 2;
+        const bOrder = b.stationType ? (order[b.stationType] ?? 2) : 2;
+        return aOrder - bOrder;
+    });
+
+    return dedupedExits;
+}
+
+
+// ─── Main Parser ─────────────────────────────────────────────────────────────
+
 async function parseMRTData() {
     console.log('\n[Parser] Loading data files...');
 
-    const osmData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/osm_mrt_data.json", "utf8"));
-    const ltaMrtData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/lta_mrt_data.json", "utf8"));
+    const osmData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'osm_mrt_data.json'), "utf8"));
+    const ltaMrtData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'lta_mrt_data.json'), "utf8"));
     let operatorMrtData = [];
     try {
-        operatorMrtData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/operator_mrt_data.json", "utf8"));
+        operatorMrtData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'operator_mrt_data.json'), "utf8"));
     } catch (e) { console.warn("[Parser] operator_mrt_data.json not found, proceeding without it."); }
-    
+
     let citymapperMrtData = {};
     try {
-        citymapperMrtData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/citymapper_mrt_data.json", "utf8"));
+        citymapperMrtData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'citymapper_mrt_data.json'), "utf8"));
     } catch (e) { console.warn("[Parser] citymapper_mrt_data.json not found, proceeding without it."); }
 
     let sgraildataMrtData = {};
     try {
-        sgraildataMrtData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/sgraildata_mrt_data.json", "utf8"));
+        sgraildataMrtData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'sgraildata_mrt_data.json'), "utf8"));
     } catch (e) { console.warn("[Parser] sgraildata_mrt_data.json not found, proceeding without it."); }
 
-    const ltaSpatialData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/lta_spatial_data.json", "utf8"));
-    const lineRelationsData = JSON.parse(fs.readFileSync("./Data/Raw/mrt/mrt_lines_station_relation_data.json", "utf8"));
+    const ltaSpatialData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'lta_spatial_data.json'), "utf8"));
+    const lineRelationsData = JSON.parse(fs.readFileSync(path.join(RAW_MRT_DIR, 'mrt_lines_station_relation_data.json'), "utf8"));
 
-    const osmStations = osmData.stations;
+    const osmStations = osmData.stations || [];
     const osmEntrances = osmData.entrances || [];
-    const osmRoutes = osmData.routes;
+    const osmRoutes = osmData.routes || [];
 
+    // Build lines early so missing stations can be included in global OSM entrance pre-assignment
+    const outputLines = buildLines(osmRoutes, lineRelationsData);
+    console.log(`[Parser] Built ${outputLines.length} line objects`);
+
+    // ── Build canonical station name set for validating operator directions ──
+    const canonicalStationNames = new Set();
+    const normalizeStationKey = (name) => String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    for (const s of (ltaSpatialData.stations || [])) {
+        const key = normalizeStationKey(s.nameEn);
+        if (key) canonicalStationNames.add(key);
+    }
+    for (const lineRel of (lineRelationsData || [])) {
+        for (const s of (lineRel.stations || [])) {
+            const key = normalizeStationKey(s.name);
+            if (key) canonicalStationNames.add(key);
+        }
+    }
+
+    // ── Prepare spatial stations ────────────────────────────────────────────
+    const preparedSpatialStations = (ltaSpatialData.stations || []).map(ltaStation => {
+        const codes = [...new Set((ltaStation.codes || []).map(normalizeStationCode).filter(Boolean))].sort();
+        const osmMatch = findOsmStationMatch(osmStations, codes, ltaStation.nameEn);
+        const stationLat = toFiniteFloat(ltaStation.latitude || (osmMatch ? osmMatch.lat : 0));
+        const stationLon = toFiniteFloat(ltaStation.longitude || (osmMatch ? osmMatch.lon : 0));
+        const rawBoundaries = Array.isArray(ltaStation.boundaries) ? ltaStation.boundaries : [];
+
+        return {
+            ltaStation,
+            name: ltaStation.nameEn,
+            codes,
+            osmMatch,
+            lat: stationLat,
+            lon: stationLon,
+            rawBoundaries,
+        };
+    });
+
+    // ── Reconcile codes & identify truly missing fallback stations ──────────
+    const existingCodes = new Set(preparedSpatialStations.flatMap(s => s.codes));
+
+    // First pass: merge new codes into existing stations that share the same name
+    for (const line of outputLines) {
+        for (const lineStn of line.stations) {
+            const stnCode = normalizeStationCode(lineStn.code);
+            if (!existingCodes.has(stnCode)) {
+                const existingStation = preparedSpatialStations.find(
+                    s => s.name.toLowerCase() === lineStn.name.toLowerCase()
+                );
+                if (existingStation) {
+                    existingStation.codes.push(stnCode);
+                    existingStation.codes = [...new Set(existingStation.codes.map(normalizeStationCode).filter(Boolean))].sort();
+                    existingCodes.add(stnCode);
+                    console.log(`[Parser] Merged new code ${stnCode} into existing station "${existingStation.name}"`);
+                }
+            }
+        }
+    }
+
+    // Second pass: group truly missing stations by lowercased name
+    const missingByName = {};
+    for (const line of outputLines) {
+        for (const lineStn of line.stations) {
+            const stnCode = normalizeStationCode(lineStn.code);
+            if (!existingCodes.has(stnCode)) {
+                const key = lineStn.name.toLowerCase();
+                if (!missingByName[key]) {
+                    missingByName[key] = {
+                        name: lineStn.name,
+                        codes: [],
+                        latitude: 0,
+                        longitude: 0,
+                    };
+                }
+                if (!missingByName[key].codes.includes(stnCode)) {
+                    missingByName[key].codes.push(stnCode);
+                }
+            }
+        }
+    }
+
+    const preparedFallbackStations = Object.values(missingByName).map(missing => {
+        const codes = [...new Set(missing.codes.map(normalizeStationCode).filter(Boolean))].sort();
+        const osmMatch = findOsmStationMatch(osmStations, codes, missing.name);
+
+        let lat = 0, lon = 0;
+        const citymapperCoord = citymapperMrtData[missing.name.toLowerCase()];
+        if (citymapperCoord && isValidSGCoord(Number(citymapperCoord.lat), Number(citymapperCoord.lon))) {
+            lat = toFiniteFloat(citymapperCoord.lat);
+            lon = toFiniteFloat(citymapperCoord.lon);
+            console.log(`[Parser] Used Citymapper coordinates for "${missing.name}": ${lat}, ${lon}`);
+        } else if (osmMatch && osmMatch.lat && osmMatch.lon) {
+            lat = toFiniteFloat(osmMatch.lat);
+            lon = toFiniteFloat(osmMatch.lon);
+        }
+
+        if (!lat || !lon) {
+            console.warn(`[Parser] ⚠ No coordinates found for "${missing.name}" — will default to 0,0`);
+        }
+
+        const rawBoundaries = Array.isArray(sgraildataMrtData[missing.name.toLowerCase()])
+            ? sgraildataMrtData[missing.name.toLowerCase()]
+            : [];
+        if (rawBoundaries.length > 0) {
+            console.log(`[Parser] Used sgraildata boundaries for "${missing.name}"`);
+        }
+
+        return {
+            name: missing.name,
+            codes,
+            osmMatch,
+            lat,
+            lon,
+            rawBoundaries,
+        };
+    });
+
+    // ── Global OSM entrance pre-assignment across ALL stations ──────────────
+    const allStationGeoms = [...preparedSpatialStations, ...preparedFallbackStations].map(s => ({
+        key: s.name.toLowerCase(),
+        name: s.name,
+        nameRegex: s.name ? new RegExp(`\\b${escapeRegExp(s.name.toLowerCase())}\\b`, 'i') : null,
+        lat: s.lat,
+        lon: s.lon,
+        boundaries: s.rawBoundaries,
+        hasBoundaries: s.rawBoundaries.length > 0,
+    }));
+    const stationGeomByKey = new Map(allStationGeoms.map(g => [g.key, g]));
+    const assignedOsmEntrancesByStation = assignOsmEntrancesToStations(osmEntrances, allStationGeoms);
+
+    // ── Build main station objects ──────────────────────────────────────────
     const outputStations = [];
 
-    for (const ltaStation of ltaSpatialData.stations) {
-        // Normalize any legacy CE codes to CC codes
-        ltaStation.codes = [...new Set(ltaStation.codes.map(normalizeStationCode))].sort();
+    for (const prep of preparedSpatialStations) {
+        const { ltaStation, codes, osmMatch, lat, lon, rawBoundaries } = prep;
+        const stationKey = ltaStation.nameEn.toLowerCase();
+        const nameZh = ltaStation.nameZh || (osmMatch && osmMatch.nameZh) || '';
+        const nameTa = (osmMatch && osmMatch.nameTa) || '';
 
-        // Find OSM node to patch Tamil name
-        let nameTa = '';
-        const osmMatch = osmStations.find(s => {
-            const refMatch = s.ref && s.ref.split(';').map(r => r.trim()).some(r => ltaStation.codes.includes(r));
-            const exactNameMatch = s.name && s.name.toLowerCase() === ltaStation.nameEn.toLowerCase();
-            return refMatch || exactNameMatch;
+        const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, codes, canonicalStationNames);
+        const finalExits = buildStationExits({
+            spatialExits: ltaStation.exits || [],
+            operatorExits: relevantOperatorData.operatorExits,
+            ltaExits: relevantOperatorData.ltaExits,
+            assignedOsmEntrances: assignedOsmEntrancesByStation.get(stationKey) || [],
+            stationGeom: stationGeomByKey.get(stationKey),
+            codes,
         });
-        if (osmMatch && osmMatch.nameTa) {
-            nameTa = osmMatch.nameTa;
-        }
 
-        // Find Operator scraped data (SMRT/SBST) for train times, exits, and amenities
-        const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, ltaStation.codes);
-
-        // Map and merge exits
-        const mergedExits = [];
-        const scrapedExits = relevantOperatorData.exits || [];
-
-        // Add exits from spatial data
-        for (const spatialExit of ltaStation.exits) {
-            const scrapedExit = scrapedExits.find(e => e.exit.toLowerCase() === spatialExit.exitCode.toLowerCase() || e.exit.toLowerCase() === spatialExit.exitCode.replace('Exit ', '').toLowerCase());
-            mergedExits.push({
-                exitName: spatialExit.exitCode,
-                coordinates: spatialExit.coordinates,
-                landmarks: scrapedExit ? scrapedExit.landmarks : []
-            });
-        }
-
-        // Add exits that are in scraped data but missing from spatial data
-        for (const scrapedExit of scrapedExits) {
-            const exists = mergedExits.some(e => e.exitName.toLowerCase() === scrapedExit.exit.toLowerCase() || e.exitName.toLowerCase() === `exit ${scrapedExit.exit}`.toLowerCase());
-            if (!exists) {
-                mergedExits.push({
-                    exitName: scrapedExit.exit.length === 1 ? `Exit ${scrapedExit.exit}` : scrapedExit.exit,
-                    coordinates: [],
-                    landmarks: scrapedExit.landmarks
-                });
-            }
-        }
-
-        const stationLat = ltaStation.latitude || (osmMatch ? osmMatch.lat : 0);
-        const stationLon = ltaStation.longitude || (osmMatch ? osmMatch.lon : 0);
-
-        // Patch empty exits with OSM entrances
-        for (const exit of mergedExits) {
-            if (!exit.coordinates || exit.coordinates.length === 0) {
-                const nearbyOsmEntrances = osmEntrances.filter(e => haversineDistance(e.lat, e.lon, stationLat, stationLon) < 400);
-                const match = nearbyOsmEntrances.find(e => e.name.toLowerCase() === exit.exitName.toLowerCase() || `exit ${e.name}`.toLowerCase() === exit.exitName.toLowerCase());
-                if (match) {
-                    exit.coordinates = [match.lat, match.lon];
-                }
-            }
-        }
-
-        // If there are still no exits or we missed some from OSM, we can add all nearby OSM entrances that aren't already in mergedExits
-        if (stationLat && stationLon) {
-            const nearbyOsmEntrances = osmEntrances.filter(e => haversineDistance(e.lat, e.lon, stationLat, stationLon) < 400);
-            for (const osmExit of nearbyOsmEntrances) {
-                const exitName = osmExit.name.length <= 3 ? `Exit ${osmExit.name}` : osmExit.name;
-                if (!mergedExits.some(e => e.exitName.toLowerCase() === exitName.toLowerCase())) {
-                    mergedExits.push({
-                        exitName: exitName,
-                        coordinates: [osmExit.lat, osmExit.lon],
-                        landmarks: []
-                    });
-                }
-            }
-        }
-
-        // Clean, standardise, and filter exit names
-        for (const e of mergedExits) {
-            let name = e.exitName.trim();
-            if (/^[A-Za-z0-9]{1,3}$/.test(name) || /^[A-Za-z0-9]+\/[A-Za-z0-9]+$/.test(name)) {
-                name = "Exit " + name;
-            }
-            if (name.toLowerCase().startsWith('lrt exit ')) {
-                name = name.substring(4).trim();
-            }
-            if (name.toLowerCase().startsWith('exit ')) {
-                name = "Exit " + name.substring(5).trim();
-            }
-            e.exitName = name;
-        }
-
-        // Only keep exits that start with "Exit "
-        const finalExits = mergedExits.filter(e => e.exitName.toLowerCase().startsWith('exit '));
-
-        finalExits.sort((a, b) => a.exitName.localeCompare(b.exitName, undefined, { numeric: true }));
-
-        // Encode boundaries
-        const boundaries = ltaStation.boundaries.map(poly => polyline.encode(poly));
+        const boundaries = rawBoundaries.map(poly => polyline.encode(poly));
 
         const station = {
             name: ltaStation.nameEn,
-            "name-chinese": ltaStation.nameZh,
+            "name-chinese": nameZh,
             "name-tamil": nameTa,
-            codes: ltaStation.codes.sort(),
-            latitude: stationLat,
-            longitude: stationLon,
+            codes,
+            latitude: lat,
+            longitude: lon,
             trainFirstLastData: relevantOperatorData.trainFirstLastData || [],
             exits: finalExits,
             amenities: relevantOperatorData.amenities || [],
-            boundaries: boundaries
+            boundaries,
         };
 
         if (ltaStation.hasDuplicateExits) {
@@ -258,144 +847,49 @@ async function parseMRTData() {
         outputStations.push(station);
     }
 
-    // Sort stations alphabetically
     outputStations.sort((a, b) => a.name.localeCompare(b.name));
-
     console.log(`[Parser] Built ${outputStations.length} station objects`);
 
-    // ── Step 6: Build line objects ──────────────────────────────────────────
-    const outputLines = buildLines(osmRoutes, lineRelationsData);
+    // ── Build fallback station objects ──────────────────────────────────────
+    if (preparedFallbackStations.length > 0) {
+        console.log(`[Parser] Reconciling ${preparedFallbackStations.length} station(s) missing from spatial data: ${preparedFallbackStations.map(s => s.name).join(', ')}`);
 
-    console.log(`[Parser] Built ${outputLines.length} line objects`);
-
-    // ── Step 7: Reconcile — create fallback stations for any missing from lines ─
-    const existingCodes = new Set(outputStations.flatMap(s => s.codes));
-
-    // First pass: merge new codes into existing stations that share the same name
-    for (const line of outputLines) {
-        for (const lineStn of line.stations) {
-            const stnCode = normalizeStationCode(lineStn.code);
-            if (!existingCodes.has(stnCode)) {
-                const existingStation = outputStations.find(s => s.name.toLowerCase() === lineStn.name.toLowerCase());
-                if (existingStation) {
-                    existingStation.codes.push(stnCode);
-                    existingStation.codes = [...new Set(existingStation.codes.map(normalizeStationCode))].filter(c => !c.startsWith('CE')).sort();
-                    existingCodes.add(stnCode);
-                    console.log(`[Parser] Merged new code ${stnCode} into existing station "${existingStation.name}"`);
-                }
-            }
-        }
-    }
-
-    // Second pass: group truly missing stations by name (to merge interchange codes)
-    const missingByName = {};
-    for (const line of outputLines) {
-        for (const lineStn of line.stations) {
-            const stnCode = normalizeStationCode(lineStn.code);
-            if (!existingCodes.has(stnCode)) {
-                if (!missingByName[lineStn.name]) {
-                    missingByName[lineStn.name] = {
-                        name: lineStn.name,
-                        codes: [],
-                        latitude: 0,
-                        longitude: 0,
-                    };
-                }
-                if (!missingByName[lineStn.name].codes.includes(stnCode)) {
-                    missingByName[lineStn.name].codes.push(stnCode);
-                }
-            }
-        }
-    }
-
-    const missingStations = Object.values(missingByName);
-    if (missingStations.length > 0) {
-        console.log(`[Parser] Reconciling ${missingStations.length} station(s) missing from spatial data: ${missingStations.map(s => s.name).join(', ')}`);
-
-        for (const missing of missingStations) {
-            // Look up LTA data for train timings and exits
-            const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, missing.codes);
-
-            // Try to find Tamil name from cached OSM data
-            let nameTa = '';
-            const osmMatch = osmStations.find(s => {
-                const refMatch = s.ref && s.ref.split(';').map(r => r.trim()).some(r => missing.codes.includes(r));
-                const exactNameMatch = s.name && s.name.toLowerCase() === missing.name.toLowerCase();
-                return refMatch || exactNameMatch;
+        for (const prep of preparedFallbackStations) {
+            const { name, codes, osmMatch, lat, lon, rawBoundaries } = prep;
+            const stationKey = name.toLowerCase();
+            const relevantOperatorData = findOperatorData(ltaMrtData, operatorMrtData, codes, canonicalStationNames);
+            const finalExits = buildStationExits({
+                spatialExits: [],
+                operatorExits: relevantOperatorData.operatorExits,
+                ltaExits: relevantOperatorData.ltaExits,
+                assignedOsmEntrances: assignedOsmEntrancesByStation.get(stationKey) || [],
+                stationGeom: stationGeomByKey.get(stationKey),
+                codes,
             });
-            if (osmMatch && osmMatch.nameTa) {
-                nameTa = osmMatch.nameTa;
-            }
 
-            // Use coordinates from Citymapper, then cached OSM data, then 0
-            let lat = 0, lon = 0;
-            const citymapperCoord = citymapperMrtData[missing.name.toLowerCase()];
-            
-            if (citymapperCoord) {
-                lat = citymapperCoord.lat;
-                lon = citymapperCoord.lon;
-                console.log(`[Parser] Used Citymapper coordinates for "${missing.name}": ${lat}, ${lon}`);
-            } else if (osmMatch && osmMatch.lat && osmMatch.lon) {
-                lat = osmMatch.lat;
-                lon = osmMatch.lon;
-            }
-
-            if (!lat || !lon) {
-                console.warn(`[Parser] ⚠ No coordinates found for "${missing.name}" — will default to 0,0`);
-            }
-            
-            let bounds = sgraildataMrtData[missing.name.toLowerCase()] || [];
-            if (bounds.length > 0) {
-                console.log(`[Parser] Used sgraildata boundaries for "${missing.name}"`);
-            }
-            
-            // Encode boundaries using polyline
-            const encodedBoundaries = bounds.map(poly => polyline.encode(poly));
-
-            const fallbackStation = {
-                name: missing.name,
-                "name-chinese": '',
-                "name-tamil": nameTa,
-                codes: missing.codes.sort(),
+            outputStations.push({
+                name,
+                "name-chinese": (osmMatch && osmMatch.nameZh) || '',
+                "name-tamil": (osmMatch && osmMatch.nameTa) || '',
+                codes,
                 latitude: lat,
                 longitude: lon,
                 trainFirstLastData: relevantOperatorData.trainFirstLastData || [],
-                exits: [],
+                exits: finalExits,
                 amenities: relevantOperatorData.amenities || [],
-                boundaries: encodedBoundaries
-            };
-
-            // Process exits from LTA/operator data (simplified — no spatial exit merging)
-            const scrapedExits = relevantOperatorData.exits || [];
-            for (const e of scrapedExits) {
-                let exitName = e.exit.trim();
-                if (/^[A-Za-z0-9]{1,3}$/.test(exitName) || /^[A-Za-z0-9]+\/[A-Za-z0-9]+$/.test(exitName)) {
-                    exitName = "Exit " + exitName;
-                }
-                if (exitName.toLowerCase().startsWith('exit ')) {
-                    exitName = "Exit " + exitName.substring(5).trim();
-                }
-                if (exitName.toLowerCase().startsWith('exit ')) {
-                    fallbackStation.exits.push({
-                        exitName: exitName,
-                        coordinates: [],
-                        landmarks: e.landmarks || []
-                    });
-                }
-            }
-            fallbackStation.exits.sort((a, b) => a.exitName.localeCompare(b.exitName, undefined, { numeric: true }));
-
-            outputStations.push(fallbackStation);
+                boundaries: rawBoundaries.map(poly => polyline.encode(poly)),
+            });
         }
 
-        // Re-sort after adding new stations
         outputStations.sort((a, b) => a.name.localeCompare(b.name));
         console.log(`[Parser] Station count after reconciliation: ${outputStations.length}`);
     }
 
-    // ── Step 8: Final validation & Write output ────────────────────────────
+    // ── Final validation & atomic write ─────────────────────────────────────
     for (const stn of outputStations) {
-        stn.codes = [...new Set(stn.codes.map(normalizeStationCode))].filter(c => !c.startsWith('CE')).sort();
+        stn.codes = [...new Set(stn.codes.map(normalizeStationCode).filter(Boolean))].sort();
+        stn.latitude = toFiniteFloat(stn.latitude);
+        stn.longitude = toFiniteFloat(stn.longitude);
     }
     for (const line of outputLines) {
         for (const stn of line.stations) {
@@ -408,9 +902,11 @@ async function parseMRTData() {
         lines: outputLines,
     };
 
-    const outputPath = './Data/Output/mrt/mrt.json';
+    const outputPath = path.join(OUTPUT_MRT_DIR, 'mrt.json');
+    const tmpPath = `${outputPath}.tmp`;
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-    fs.writeFileSync(outputPath, JSON.stringify(mrtData), 'utf8');
+    fs.writeFileSync(tmpPath, JSON.stringify(mrtData), 'utf8');
+    fs.renameSync(tmpPath, outputPath);
     console.log("\n[Parser] MRT data generated and saved successfully!");
 }
 
@@ -433,9 +929,6 @@ function buildLines(osmRoutes, lineRelationsData) {
         'PTL': { type: 'lrt' },
     };
 
-    // Map OSM route names/refs to our line codes
-    // OSM route relations may have `ref` like "NSL", "EWL", etc.
-    // or names like "North South Line", etc.
     const routesByLineCode = {};
 
     for (const route of osmRoutes) {
@@ -479,20 +972,17 @@ function buildLines(osmRoutes, lineRelationsData) {
         const lineName = lineRelation.lineName;
         const osmLineRoutes = routesByLineCode[lineCode] || [];
 
-        // Collect all polyline segments from all OSM route relations for this line
         const linePolylines = [];
-
-        // Deduplicate segments: OSM has forward/backward route relations
-        // We want unique geometry, so we take segments from the first route that has them,
-        // or merge if they have different geometry
         const seenSegments = new Set();
 
         for (const route of osmLineRoutes) {
-            for (const segment of route.segments) {
-                // Create a simple hash of the segment for deduplication
-                const hash = segment.map(p => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).join('|');
-                if (!seenSegments.has(hash)) {
-                    seenSegments.add(hash);
+            for (const segment of (route.segments || [])) {
+                if (!Array.isArray(segment) || segment.length === 0) continue;
+                const fwdHash = segment.map(p => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).join('|');
+                const revHash = [...segment].reverse().map(p => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).join('|');
+                const canonicalHash = fwdHash < revHash ? fwdHash : revHash;
+                if (!seenSegments.has(canonicalHash)) {
+                    seenSegments.add(canonicalHash);
                     linePolylines.push(polyline.encode(segment));
                 }
             }
@@ -517,90 +1007,174 @@ function buildLines(osmRoutes, lineRelationsData) {
 }
 
 
-// ─── LTA Data Lookup ─────────────────────────────────────────────────────────
+// ─── Operator & LTA Data Lookup ──────────────────────────────────────────────
 
 /**
- * Finds Operator station data (exits, landmarks, train times, amenities) matching the codes.
- * Falls back to LTA data if not found.
+ * Finds Operator & LTA station data (train times, exits, landmarks, amenities)
+ * matching the station codes. LTA train timings are primary with Operator
+ * directions appended when not already present. Both operator and LTA exits
+ * are preserved separately for fallback landmark lookup.
  */
-function findOperatorData(ltaData, operatorData, stationCodes) {
-    const normalizedCodes = [...new Set(stationCodes.map(normalizeStationCode))].sort();
+function findOperatorData(ltaData, operatorData, stationCodes, canonicalStationNames = new Set()) {
+    const normalizedCodes = [...new Set((stationCodes || []).map(normalizeStationCode).filter(Boolean))].sort();
     const result = {
         trainFirstLastData: [],
-        exits: [],
-        amenities: []
+        operatorExits: [],
+        ltaExits: [],
+        amenities: [],
     };
 
-    let hasOperatorExits = false;
+    const seenTowards = new Set();
+    const seenAmenities = new Set();
+    const pushAmenity = (amObj) => {
+        if (!amObj || typeof amObj.name !== 'string') return;
+        const name = amObj.name.trim();
+        if (!name) return;
+        const key = `${name.toLowerCase()}|${amObj.type || ''}|${amObj.unit || ''}`;
+        if (!seenAmenities.has(key)) {
+            seenAmenities.add(key);
+            result.amenities.push({ ...amObj, name });
+        }
+    };
 
-    // 1. Get Exits and Amenities from Operator Data
-    for (const entry of operatorData) {
-        const entryCodes = (entry.codes || []).map(normalizeStationCode);
-        const hasCodeMatch = normalizedCodes.some(c => entryCodes.includes(c));
-        if (hasCodeMatch) {
-            if (entry.exits && entry.exits.length > 0) {
-                result.exits.push(...entry.exits);
-                hasOperatorExits = true;
+    const foodKeywords = [
+        "cafe", "bakery", "restaurant", "food", "macdonald", "burger", "salad",
+        "eat", "donut", "coffee", "bean", "tea", "juice", "cake", "pastry", "pastries",
+    ];
+
+    // 1. Primary train timings & fallback exits from ALL matching LTA entries
+    const ltaExitsMap = new Map();
+    for (const entry of ltaData) {
+        if (!entry || !entry.id) continue;
+        const ltaCodes = entry.id.split('-').map(normalizeStationCode).filter(Boolean).sort();
+        const exactMatch = normalizedCodes.join('-') === ltaCodes.join('-');
+        const codeMatch = normalizedCodes.some(c =>
+            c === entry.id || c === normalizeStationCode(entry.id) || ltaCodes.includes(c)
+        );
+        if (exactMatch || codeMatch) {
+            if (Array.isArray(entry.directions)) {
+                for (const dir of entry.directions) {
+                    if (!hasTrainTimes(dir)) continue;
+                    const normTowards = normalizeTowards(dir.towards);
+                    if (!normTowards || seenTowards.has(normTowards)) continue;
+                    seenTowards.add(normTowards);
+                    result.trainFirstLastData.push({
+                        ...dir,
+                        firstTrain: normalizeTimingEntries(dir.firstTrain),
+                        lastTrain: normalizeTimingEntries(dir.lastTrain),
+                    });
+                }
             }
-            if (entry.amenities && entry.amenities.length > 0) {
-                for (const am of entry.amenities) {
-                    if (am.type === 'facility') {
-                        // Ignore facilities like wide faregates
-                    } else if (am.name.startsWith('ATM: ')) {
-                        result.amenities.push({ name: am.name.substring(5), type: 'ATM' });
-                    } else if (am.name.toLowerCase().startsWith('bicycle racks: ')) {
-                        const val = am.name.split(':')[1].trim().toLowerCase();
-                        if (val === 'yes' || val === 'true') {
-                            result.amenities.push({ name: 'Bicycle Racks', type: 'Bicycle Racks' });
-                        }
-                    } else if (am.name.toLowerCase().startsWith('bicycle: ')) {
-                        // Ignore
-                    } else if (am.name.startsWith('TransitLink Ticket Office')) {
-                        const match = am.name.match(/^TransitLink Ticket Office(?:\s*:\s*(.*))?$/i);
-                        const desc = match && match[1] ? match[1].trim() : '';
-                        const obj = { name: 'TransitLink Ticket Office', type: 'ticket_office' };
-                        if (desc) obj.description = desc;
-                        result.amenities.push(obj);
+            if (Array.isArray(entry.exits)) {
+                for (const exit of entry.exits) {
+                    if (!exit || typeof exit.exit !== 'string') continue;
+                    const exitName = normalizeExitName(exit.exit);
+                    const exitKey = exitName.toLowerCase();
+                    if (!exitKey) continue;
+                    if (!ltaExitsMap.has(exitKey)) {
+                        ltaExitsMap.set(exitKey, {
+                            exitName,
+                            exitKey,
+                            landmarks: mergeLandmarks(exit.landmarks),
+                        });
                     } else {
-                        const nameLower = am.name.toLowerCase();
-                        const foodKeywords = ["cafe", "bakery", "restaurant", "food", "macdonald", "burger", "salad", "eat", "donut", "coffee", "bean", "tea", "juice", "cake", "pastry", "pastries"];
-
-                        if (nameLower.includes('clinic') || nameLower.includes('medical') || nameLower.includes('dental')) {
-                            am.type = 'clinic';
-                        } else if (foodKeywords.some(kw => nameLower.includes(kw))) {
-                            am.type = 'food';
-                        }
-                        result.amenities.push(am);
+                        const existing = ltaExitsMap.get(exitKey);
+                        existing.landmarks = mergeLandmarks(existing.landmarks, exit.landmarks);
                     }
                 }
             }
         }
     }
+    result.ltaExits = Array.from(ltaExitsMap.values());
 
-    // Deduplicate exits from operator data
-    const uniqueExitsMap = new Map();
-    for (const exit of result.exits) {
-        let normName = exit.exit.toLowerCase();
-        if (normName.startsWith('exit ')) normName = normName.replace('exit ', '');
+    // 2. Exits, amenities, and supplementary train timings from Operator Data
+    const operatorExitsMap = new Map();
+    for (const entry of operatorData) {
+        if (!entry) continue;
+        const entryCodes = (entry.codes || []).map(normalizeStationCode).filter(Boolean);
+        const hasCodeMatch = normalizedCodes.some(c => entryCodes.includes(c));
+        if (!hasCodeMatch) continue;
 
-        if (!uniqueExitsMap.has(normName)) {
-            uniqueExitsMap.set(normName, exit);
-        } else {
-            const existing = uniqueExitsMap.get(normName);
-            existing.landmarks = [...new Set([...existing.landmarks, ...(exit.landmarks || [])])];
+        if (Array.isArray(entry.exits)) {
+            for (const exit of entry.exits) {
+                if (!exit || typeof exit.exit !== 'string') continue;
+                const exitName = normalizeExitName(exit.exit);
+                const exitKey = exitName.toLowerCase();
+                if (!exitKey) continue;
+                const isLrt = typeof exit.isLrt === 'boolean' ? exit.isLrt : undefined;
+                const modeKey = isLrt === true ? 'LRT' : isLrt === false ? 'MRT' : 'ANY';
+                const dedupeKey = `${exitKey}|${modeKey}`;
+                if (!operatorExitsMap.has(dedupeKey)) {
+                    operatorExitsMap.set(dedupeKey, {
+                        exitName,
+                        exitKey,
+                        isLrt,
+                        landmarks: mergeLandmarks(exit.landmarks),
+                    });
+                } else {
+                    const existing = operatorExitsMap.get(dedupeKey);
+                    existing.landmarks = mergeLandmarks(existing.landmarks, exit.landmarks);
+                }
+            }
+        }
+
+        if (Array.isArray(entry.trainFirstLastData)) {
+            const isCompleteDir = (d) =>
+                Array.isArray(d.firstTrain) && d.firstTrain.length > 0 &&
+                Array.isArray(d.lastTrain) && d.lastTrain.length > 0;
+            const hasCompleteDirection =
+                result.trainFirstLastData.some(isCompleteDir) ||
+                entry.trainFirstLastData.some(isCompleteDir);
+            for (const dir of entry.trainFirstLastData) {
+                if (!hasTrainTimes(dir)) continue;
+                if (!isCompleteDir(dir) && hasCompleteDirection) continue;
+                if (!isValidOperatorDirection(dir.towards, canonicalStationNames)) continue;
+                const normTowards = normalizeTowards(dir.towards);
+                if (!normTowards || seenTowards.has(normTowards)) continue;
+                seenTowards.add(normTowards);
+                result.trainFirstLastData.push({
+                    ...dir,
+                    towards: cleanTowards(dir.towards),
+                    firstTrain: normalizeTimingEntries(dir.firstTrain),
+                    lastTrain: normalizeTimingEntries(dir.lastTrain),
+                });
+            }
+        }
+
+        if (Array.isArray(entry.amenities)) {
+            for (const am of entry.amenities) {
+                if (!am || typeof am.name !== 'string') continue;
+                if (am.type === 'facility') {
+                    // Ignore facilities like wide faregates
+                } else if (am.name.startsWith('ATM: ')) {
+                    pushAmenity({ name: am.name.substring(5), type: 'ATM' });
+                } else if (am.name.toLowerCase().startsWith('bicycle racks: ')) {
+                    const val = (am.name.split(':')[1] || '').trim().toLowerCase();
+                    if (val === 'yes' || val === 'true') {
+                        pushAmenity({ name: 'Bicycle Racks', type: 'Bicycle Racks' });
+                    }
+                } else if (am.name.toLowerCase().startsWith('bicycle: ')) {
+                    // Ignore
+                } else if (am.name.startsWith('TransitLink Ticket Office')) {
+                    const match = am.name.match(/^TransitLink Ticket Office(?:\s*:\s*(.*))?$/i);
+                    const desc = match && match[1] ? match[1].trim() : '';
+                    const obj = { name: 'TransitLink Ticket Office', type: 'ticket_office' };
+                    if (desc) obj.description = desc;
+                    pushAmenity(obj);
+                } else {
+                    const cloned = { ...am };
+                    const nameLower = cloned.name.toLowerCase();
+                    if (nameLower.includes('clinic') || nameLower.includes('medical') || nameLower.includes('dental')) {
+                        cloned.type = 'clinic';
+                    } else if (foodKeywords.some(kw => nameLower.includes(kw))) {
+                        cloned.type = 'food';
+                    }
+                    pushAmenity(cloned);
+                }
+            }
         }
     }
-    result.exits = Array.from(uniqueExitsMap.values());
-
-    // 2. Get Train Timings from LTA Data (and fallback for exits)
-    for (const entry of ltaData) {
-        const ltaCodes = entry.id.split('-').map(normalizeStationCode).sort();
-        if (normalizedCodes.join('-') === ltaCodes.join('-') || normalizedCodes.some(c => c === entry.id || c === normalizeStationCode(entry.id))) {
-            result.trainFirstLastData = entry.directions || [];
-            if (!hasOperatorExits) result.exits = entry.exits || [];
-            break;
-        }
-    }
+    result.operatorExits = Array.from(operatorExitsMap.values());
 
     return result;
 }

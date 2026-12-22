@@ -17,33 +17,46 @@
  *   ./Data/Raw/bus/datamall_services.json — DataMall /BusServices
  *   ./Data/Raw/bus/datamall_routes.json   — DataMall /BusRoutes
  *   ./Data/Raw/bus/lta_stops.json         — LTA website bus_stops.xml
- *   ./Data/Raw/bus/lta_services.json      — LTA website bus_services.xml list
  *   ./Data/Raw/bus/lta_routes.json        — LTA website route XMLs (special svcs only)
+ *   ./Data/Raw/bus/lta_route_lines.json   — KML / BusRouter polylines
  *
  * Writes (output):
- *   ./Data/Output/bus/output_stops.json
- *   ./Data/Output/bus/output_services.json
+ *   ./Data/Output/bus/stops.json
+ *   ./Data/Output/bus/services.json
+ *   ./Data/Output/bus/first_last_timings.json
+ *   ./Data/Output/bus/first-last-timings/<stopCode>.json
+ *   ./Data/Output/bus/route_lines.json
+ *   ./Data/Output/bus/route-lines/<sanitizedSvc>.json
  *
  * Output formats:
  *   Stops:
  *     [{ id, Name, Road, cords: [lng, lat], Services: string[] }]
  *
  *   Services:
- *     { [serviceNo]: { name: "Origin ⇄/⟲ Destination", routes: string[][] } }
+ *     { [serviceNo]: { name: "Origin ⇄/⟲ Destination", type, routes: string[][], fare?, schedule? } }
  */
 
 'use strict';
 
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
 
 const fs = require('fs');
 const path = require('path');
+const polyline = require('@mapbox/polyline');
 
 const { fetchDatamallBusData } = require('./fetchDatamallBusData');
 const { fetchLTABusData } = require('./fetchLTABusData');
-const { fetchBusRouteLines } = require('./fetchBusRouteLines');
+const { fetchBusRouteLines, collapseBloatCycles } = require('./fetchBusRouteLines');
+const { atomicWriteJSON } = require('./httpUtils');
 
 const TESTING_MODE = process.env.TESTING_MODE === 'true';
+
+// Generous Singapore + JB (Larkin Ter) coordinate bounds
+const LAT_MIN = 1.10;
+const LAT_MAX = 1.55;
+const LNG_MIN = 103.50;
+const LNG_MAX = 104.20;
+const METERS_PER_DEG_LAT = 111320;
 
 const RAW_DIR = path.resolve(__dirname, '../../../Data/Raw/bus');
 const OUTPUT_DIR = path.resolve(__dirname, '../../../Data/Output/bus');
@@ -95,114 +108,542 @@ if (require.main === module) {
     });
 }
 
+// ─── Geometry & Validation Helpers ────────────────────────────────────────────
+
+function isValidCoord(lat, lng) {
+    return (
+        Number.isFinite(lat) &&
+        Number.isFinite(lng) &&
+        lat >= LAT_MIN &&
+        lat <= LAT_MAX &&
+        lng >= LNG_MIN &&
+        lng <= LNG_MAX
+    );
+}
+
+function haversineDistance(lat1, lon1, lat2, lon2) {
+    const toRad = (value) => (value * Math.PI) / 180;
+    const R = 6371e3;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+}
+
+/**
+ * Sanitize a stop code or service key for safe use as a split-file filename.
+ */
+function sanitizeFilename(key) {
+    return String(key).replace(/[\/\\:*?"<>|]/g, '_').trim();
+}
+
+/**
+ * Atomically replace a split-output directory by writing into a sibling temp
+ * directory first, backing up the existing dir, renaming into place, and
+ * rolling back on failure.
+ */
+function atomicWriteSplitDir(dirPath, writeContentsFn) {
+    const tmpDir = `${dirPath}.${process.pid}.tmp`;
+    const bakDir = `${dirPath}.${process.pid}.bak`;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.mkdirSync(tmpDir, { recursive: true });
+    try {
+        writeContentsFn(tmpDir);
+        fs.rmSync(bakDir, { recursive: true, force: true });
+        if (fs.existsSync(dirPath)) {
+            fs.renameSync(dirPath, bakDir);
+        }
+        fs.renameSync(tmpDir, dirPath);
+        fs.rmSync(bakDir, { recursive: true, force: true });
+    } catch (err) {
+        if (!fs.existsSync(dirPath) && fs.existsSync(bakDir)) {
+            try {
+                fs.renameSync(bakDir, dirPath);
+            } catch {
+                // ignore restore failure
+            }
+        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        throw err;
+    }
+}
+
+function pointToPolylineMeters(lat, lng, coords) {
+    if (!Array.isArray(coords) || coords.length === 0) return Infinity;
+    if (coords.length === 1) {
+        return haversineDistance(lat, lng, coords[0][0], coords[0][1]);
+    }
+
+    const mPerDegLng = METERS_PER_DEG_LAT * Math.cos((lat * Math.PI) / 180);
+    let bestDistSq = Infinity;
+
+    for (let i = 0; i < coords.length - 1; i++) {
+        const ax = (coords[i][1] - lng) * mPerDegLng;
+        const ay = (coords[i][0] - lat) * METERS_PER_DEG_LAT;
+        const bx = (coords[i + 1][1] - lng) * mPerDegLng;
+        const by = (coords[i + 1][0] - lat) * METERS_PER_DEG_LAT;
+
+        const dx = bx - ax;
+        const dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        let t = 0;
+        if (lenSq > 0) {
+            t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq));
+        }
+
+        const px = ax + t * dx;
+        const py = ay + t * dy;
+        const distSq = px * px + py * py;
+        if (distSq < bestDistSq) bestDistSq = distSq;
+    }
+
+    return Math.sqrt(bestDistSq);
+}
+
+function collectStopCoords(routeStops, allStops) {
+    const stopPts = [];
+    for (const code of routeStops) {
+        const stop = allStops[code];
+        if (stop && Array.isArray(stop.cords) && stop.cords.length === 2) {
+            stopPts.push([stop.cords[1], stop.cords[0]]);
+        }
+    }
+    return stopPts;
+}
+
+function computeStopCoverage(pts, stopPts, maxDistMeters = 300) {
+    if (!Array.isArray(stopPts) || stopPts.length === 0 || !Array.isArray(pts) || pts.length === 0) {
+        return 0;
+    }
+    let within = 0;
+    for (const [lat, lng] of stopPts) {
+        if (pointToPolylineMeters(lat, lng, pts) <= maxDistMeters) {
+            within++;
+        }
+    }
+    return within / stopPts.length;
+}
+
+/**
+ * Compute how many ordered stops can be matched monotonically forward along
+ * a polyline using an earliest-valid-candidate scan.
+ * For each stop, collects all vertex indices within 300m (ascending); if none
+ * are within 300m, falls back to the single nearest vertex within 600m.
+ */
+function computeMonotoneProgress(pts, stopPts, initialPrevIdx = 0) {
+    let prevIdx = initialPrevIdx;
+    let matched = 0;
+    let firstIdx = -1;
+    let lastIdx = -1;
+
+    for (let s = 0; s < stopPts.length; s++) {
+        const [sLat, sLng] = stopPts[s];
+        let chosen = -1;
+        let bestDist = Infinity;
+        let bestIdx = -1;
+
+        for (let i = 0; i < pts.length; i++) {
+            const d = haversineDistance(sLat, sLng, pts[i][0], pts[i][1]);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+            if (chosen === -1 && i >= prevIdx && d <= 300) {
+                chosen = i;
+            }
+        }
+
+        if (chosen === -1 && bestDist <= 600 && bestIdx >= prevIdx) {
+            chosen = bestIdx;
+        }
+
+        if (chosen !== -1) {
+            if (firstIdx === -1) firstIdx = chosen;
+            lastIdx = chosen;
+            prevIdx = chosen;
+            matched++;
+        }
+    }
+
+    return { matched, firstIdx, lastIdx };
+}
+
+/**
+ * Slice a parent service's oriented polyline to cover an ordered short-trip
+ * stop sequence. Evaluates candidate starting passes of stop 0 (so stem-and-loop
+ * parents select the exact outbound or return pass instead of spanning the loop),
+ * then refines the start/end vertices to the closest point on the chosen pass.
+ */
+function sliceParentPolylineForStops(basePts, stopPts) {
+    if (basePts.length < 2 || stopPts.length < 2) return null;
+
+    // Build contiguous candidate index runs within 300m for the first stop
+    const [startLat, startLng] = stopPts[0];
+    const startCandidates = [];
+    let runStart = -1;
+    let bestInRunDist = Infinity;
+    let bestInRunIdx = -1;
+
+    for (let i = 0; i < basePts.length; i++) {
+        const d = haversineDistance(startLat, startLng, basePts[i][0], basePts[i][1]);
+        if (d <= 300) {
+            if (runStart === -1) {
+                runStart = i;
+                bestInRunDist = d;
+                bestInRunIdx = i;
+            } else if (d < bestInRunDist) {
+                bestInRunDist = d;
+                bestInRunIdx = i;
+            }
+        } else if (runStart !== -1) {
+            startCandidates.push(bestInRunIdx);
+            runStart = -1;
+        }
+    }
+    if (runStart !== -1) {
+        startCandidates.push(bestInRunIdx);
+    }
+
+    // Fallback: single nearest vertex within 600m
+    if (startCandidates.length === 0) {
+        let bestDist = Infinity;
+        let bestIdx = -1;
+        for (let i = 0; i < basePts.length; i++) {
+            const d = haversineDistance(startLat, startLng, basePts[i][0], basePts[i][1]);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        if (bestDist <= 600 && bestIdx !== -1) {
+            startCandidates.push(bestIdx);
+        }
+    }
+
+    if (startCandidates.length === 0) return null;
+
+    const restStops = stopPts.slice(1);
+    const [endLat, endLng] = stopPts[stopPts.length - 1];
+    let bestSlice = null;
+
+    for (const vStart of startCandidates) {
+        const prog = computeMonotoneProgress(basePts, restStops, vStart);
+        const totalMatched = 1 + prog.matched;
+        if (prog.lastIdx <= vStart) continue;
+
+        // Refine end vertex to the closest vertex in the contiguous <=300m run around prog.lastIdx
+        let vEnd = prog.lastIdx;
+        let bestEndDist = haversineDistance(endLat, endLng, basePts[vEnd][0], basePts[vEnd][1]);
+        if (bestEndDist <= 300) {
+            for (let i = vEnd + 1; i < basePts.length; i++) {
+                const d = haversineDistance(endLat, endLng, basePts[i][0], basePts[i][1]);
+                if (d > 300) break;
+                if (d < bestEndDist) {
+                    bestEndDist = d;
+                    vEnd = i;
+                }
+            }
+        }
+        if (vEnd <= vStart) continue;
+
+        const span = vEnd - vStart;
+        if (
+            !bestSlice ||
+            totalMatched > bestSlice.matched ||
+            (totalMatched === bestSlice.matched && span < bestSlice.span)
+        ) {
+            bestSlice = { matched: totalMatched, span, vStart, vEnd };
+        }
+    }
+
+    if (!bestSlice) return null;
+    const sliced = basePts.slice(bestSlice.vStart, bestSlice.vEnd + 1);
+    return sliced.length >= 2 ? sliced : null;
+}
+
+function computeStepDirectionScore(pts, stopPts) {
+    let prevIdx = -1;
+    let up = 0;
+    let down = 0;
+
+    for (let s = 0; s < stopPts.length; s++) {
+        const [sLat, sLng] = stopPts[s];
+        let bestDist = Infinity;
+        let bestIdx = 0;
+        for (let i = 0; i < pts.length; i++) {
+            const d = haversineDistance(sLat, sLng, pts[i][0], pts[i][1]);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+        if (prevIdx !== -1) {
+            if (bestIdx > prevIdx) up++;
+            else if (bestIdx < prevIdx) down++;
+        }
+        prevIdx = bestIdx;
+    }
+
+    return up - down;
+}
+
+/**
+ * Check if an encoded polyline runs in reverse relative to its ordered route
+ * stops using monotone progression scoring, and reverse it if so.
+ * Breaks exact ties using endpoint distance (non-loops) and consecutive
+ * nearest-vertex step direction (antisymmetric & idempotent).
+ */
+function orientPolylineToStops(encodedPoly, routeStops, allStops) {
+    if (!encodedPoly || !Array.isArray(routeStops) || routeStops.length < 2) {
+        return encodedPoly;
+    }
+
+    const pts = polyline.decode(encodedPoly);
+    if (pts.length < 2) return encodedPoly;
+
+    const stopPts = collectStopCoords(routeStops, allStops);
+    if (stopPts.length < 2) return encodedPoly;
+
+    const isLoop =
+        routeStops[0] === routeStops[routeStops.length - 1] ||
+        haversineDistance(
+            stopPts[0][0],
+            stopPts[0][1],
+            stopPts[stopPts.length - 1][0],
+            stopPts[stopPts.length - 1][1]
+        ) < 300;
+
+    const revPts = pts.slice().reverse();
+    const fwd = computeMonotoneProgress(pts, stopPts);
+    const rev = computeMonotoneProgress(revPts, stopPts);
+
+    let shouldReverse = false;
+    if (isLoop) {
+        if (rev.matched >= fwd.matched + 2) {
+            shouldReverse = true;
+        } else if (rev.matched === fwd.matched) {
+            const fwdScore = computeStepDirectionScore(pts, stopPts);
+            const revScore = computeStepDirectionScore(revPts, stopPts);
+            shouldReverse = revScore > fwdScore;
+        }
+    } else if (rev.matched > fwd.matched) {
+        shouldReverse = true;
+    } else if (rev.matched === fwd.matched) {
+        const fwdCost =
+            haversineDistance(stopPts[0][0], stopPts[0][1], pts[0][0], pts[0][1]) +
+            haversineDistance(
+                stopPts[stopPts.length - 1][0],
+                stopPts[stopPts.length - 1][1],
+                pts[pts.length - 1][0],
+                pts[pts.length - 1][1]
+            );
+        const revCost =
+            haversineDistance(
+                stopPts[0][0],
+                stopPts[0][1],
+                pts[pts.length - 1][0],
+                pts[pts.length - 1][1]
+            ) +
+            haversineDistance(
+                stopPts[stopPts.length - 1][0],
+                stopPts[stopPts.length - 1][1],
+                pts[0][0],
+                pts[0][1]
+            );
+        if (Math.abs(revCost - fwdCost) > 10) {
+            shouldReverse = revCost < fwdCost;
+        } else {
+            const fwdScore = computeStepDirectionScore(pts, stopPts);
+            const revScore = computeStepDirectionScore(revPts, stopPts);
+            if (revScore !== fwdScore) {
+                shouldReverse = revScore > fwdScore;
+            } else {
+                shouldReverse = revCost < fwdCost;
+            }
+        }
+    }
+
+    if (!shouldReverse) return encodedPoly;
+    return polyline.encode(revPts);
+}
+
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
 async function parseBusData() {
     console.log('[Parser] Loading raw data files...');
 
-    // Load all raw data
     const dmStopsRaw = JSON.parse(fs.readFileSync(RAW.dmStops, 'utf8'));
     const dmServicesRaw = JSON.parse(fs.readFileSync(RAW.dmServices, 'utf8'));
     const dmRoutesRaw = JSON.parse(fs.readFileSync(RAW.dmRoutes, 'utf8'));
     const ltaStopsRaw = JSON.parse(fs.readFileSync(RAW.ltaStops, 'utf8'));
-    // const ltaServicesRaw= JSON.parse(fs.readFileSync(RAW.ltaServices,'utf8')); // not needed in parser
     const ltaRoutesRaw = JSON.parse(fs.readFileSync(RAW.ltaRoutes, 'utf8'));
 
-    console.log(`  DataMall: ${dmStopsRaw.length} stops, ${dmServicesRaw.length} service records, ${dmRoutesRaw.length} route-stop records`);
-    console.log(`  LTA XML:  ${ltaStopsRaw.length} stops, ${Object.keys(ltaRoutesRaw).length} special service routes`);
+    console.log(
+        `  DataMall: ${dmStopsRaw.length} stops, ${dmServicesRaw.length} service records, ${dmRoutesRaw.length} route-stop records`
+    );
+    console.log(
+        `  LTA XML:  ${ltaStopsRaw.length} stops, ${Object.keys(ltaRoutesRaw).length} special service routes`
+    );
 
     // ── 1. Build stop lookup maps ────────────────────────────────────────────
 
-    // LTA website stops (for special service stop codes like -P110, -S23, etc.)
-    // keyed by code
-    const ltaStopMap = {};
-    for (const s of ltaStopsRaw) {
-        ltaStopMap[s.code] = s;
-    }
-
-    // ── 1a. Build non-standard → standard stop code remapping ────────────────
-    //
-    // Deduplicate non-standard LTA stop codes (which always start with "-") by
-    // first matching the stop name, and then finding the closest match that is
-    // within a 100m radius.
-    const ltaNonStandard = ltaStopsRaw.filter(s => s.code.startsWith('-'));
-    const dmStandard = dmStopsRaw; // all DataMall stops are standard 5-digit codes
-
-    const nonStandardToStandard = {};
-
-    function haversineDistance(lat1, lon1, lat2, lon2) {
-        const toRad = value => (value * Math.PI) / 180;
-        const R = 6371e3;
-        const dLat = toRad(lat2 - lat1);
-        const dLon = toRad(lon2 - lon1);
-        const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
-            Math.sin(dLon / 2) * Math.sin(dLon / 2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        return R * c;
-    }
-
-    for (const ns of ltaNonStandard) {
-        const nsName = ns.name.trim().toLowerCase();
-
-        // 1. First match by stop name
-        const nameMatches = dmStandard.filter(std =>
-            std.Description.trim().toLowerCase() === nsName
-        );
-
-        // 2. Filter matches to those within 100m, and compute distance
-        const validMatches = [];
-        for (const std of nameMatches) {
-            const dist = haversineDistance(ns.lat, ns.lng, std.Latitude, std.Longitude);
-            if (dist <= 100) {
-                validMatches.push({ std, dist });
-            }
-        }
-
-        // 3. If multiple are observed, match to the nearest one
-        if (validMatches.length > 0) {
-            validMatches.sort((a, b) => a.dist - b.dist);
-            nonStandardToStandard[ns.code] = validMatches[0].std.BusStopCode;
-        }
-    }
-    console.log(`  Stop dedup table: ${Object.keys(nonStandardToStandard).length} non-standard codes will be remapped (name + <=100m)`);
-
-    /** Resolve a stop code: replace non-standard with its canonical standard ID if known. */
-    const resolveCode = code => nonStandardToStandard[code] || code;
-
-    // DataMall stops (authoritative for public stops, 5-digit codes)
-    // keyed by BusStopCode
     const dmStopMap = {};
     for (const s of dmStopsRaw) {
+        if (!s || !s.BusStopCode) continue;
         dmStopMap[s.BusStopCode] = s;
     }
 
-    // Merged stop map: DataMall takes priority for overlapping codes
-    // LTA website fills in special stops (Premium/Shuttle etc.)
+    const ltaStopMap = {};
+    for (const s of ltaStopsRaw) {
+        if (!s || !s.code) continue;
+        ltaStopMap[s.code] = s;
+    }
+
+    // Helper: lookup valid coord [lat, lng] for any stop code before dedup
+    const getKnownValidCoord = (code) => {
+        const dm = dmStopMap[code];
+        if (dm && isValidCoord(dm.Latitude, dm.Longitude)) {
+            return [dm.Latitude, dm.Longitude];
+        }
+        const lta = ltaStopMap[code];
+        if (lta && isValidCoord(lta.lat, lta.lng)) {
+            return [lta.lat, lta.lng];
+        }
+        return null;
+    };
+
+    // Collect neighboring valid stop coordinates for non-standard stops from lta_routes
+    // to disambiguate name-only fallback matches when upstream coordinates are corrupt.
+    const adjacentCoordsByStop = new Map();
+    for (const info of Object.values(ltaRoutesRaw)) {
+        for (const dir of info.directions || []) {
+            const stops = dir.stops || [];
+            for (let i = 0; i < stops.length; i++) {
+                const code = stops[i];
+                if (!code || !code.startsWith('-')) continue;
+                const neighbors = [];
+                for (let offset = 1; offset <= 2; offset++) {
+                    if (i - offset >= 0) {
+                        const c = getKnownValidCoord(stops[i - offset]);
+                        if (c) neighbors.push(c);
+                    }
+                    if (i + offset < stops.length) {
+                        const c = getKnownValidCoord(stops[i + offset]);
+                        if (c) neighbors.push(c);
+                    }
+                }
+                if (neighbors.length > 0) {
+                    if (!adjacentCoordsByStop.has(code)) adjacentCoordsByStop.set(code, []);
+                    adjacentCoordsByStop.get(code).push(...neighbors);
+                }
+            }
+        }
+    }
+
+    // ── 1a. Build non-standard → standard stop code remapping ────────────────
+    const ltaNonStandard = ltaStopsRaw.filter((s) => s && s.code && s.code.startsWith('-'));
+    const dmStandard = dmStopsRaw.filter((s) => s && isValidCoord(s.Latitude, s.Longitude));
+    const nonStandardToStandard = {};
+    let invalidCoordRemapped = 0;
+
+    for (const ns of ltaNonStandard) {
+        const nsName = (ns.name || '').trim().toLowerCase();
+        if (!nsName) continue;
+
+        const nameMatches = dmStandard.filter(
+            (std) => (std.Description || '').trim().toLowerCase() === nsName
+        );
+        if (nameMatches.length === 0) continue;
+
+        if (isValidCoord(ns.lat, ns.lng)) {
+            // Standard geometric proximity dedup (name + <=100m)
+            const validMatches = [];
+            for (const std of nameMatches) {
+                const dist = haversineDistance(ns.lat, ns.lng, std.Latitude, std.Longitude);
+                if (dist <= 100) {
+                    validMatches.push({ std, dist });
+                }
+            }
+            if (validMatches.length > 0) {
+                validMatches.sort((a, b) => a.dist - b.dist);
+                nonStandardToStandard[ns.code] = validMatches[0].std.BusStopCode;
+            }
+        } else {
+            // Upstream coordinate is corrupt/missing — discard it and attempt safe name-based recovery
+            if (nameMatches.length === 1) {
+                nonStandardToStandard[ns.code] = nameMatches[0].BusStopCode;
+                invalidCoordRemapped++;
+                console.warn(
+                    `  [Dedup] Stop ${ns.code} ("${ns.name}") had invalid coords (${ns.lat}, ${ns.lng}); remapped via unique name match → ${nameMatches[0].BusStopCode}`
+                );
+            } else {
+                const adj = adjacentCoordsByStop.get(ns.code);
+                if (adj && adj.length > 0) {
+                    const avgLat = adj.reduce((s, p) => s + p[0], 0) / adj.length;
+                    const avgLng = adj.reduce((s, p) => s + p[1], 0) / adj.length;
+                    const scored = nameMatches
+                        .map((std) => ({
+                            std,
+                            dist: haversineDistance(avgLat, avgLng, std.Latitude, std.Longitude),
+                        }))
+                        .sort((a, b) => a.dist - b.dist);
+                    if (scored[0].dist <= 5000) {
+                        nonStandardToStandard[ns.code] = scored[0].std.BusStopCode;
+                        invalidCoordRemapped++;
+                        console.warn(
+                            `  [Dedup] Stop ${ns.code} ("${ns.name}") had invalid coords (${ns.lat}, ${ns.lng}); remapped via route-neighbor proximity → ${scored[0].std.BusStopCode}`
+                        );
+                    }
+                }
+            }
+        }
+    }
+    console.log(
+        `  Stop dedup table: ${Object.keys(nonStandardToStandard).length} non-standard codes remapped (${invalidCoordRemapped} recovered from invalid coords)`
+    );
+
+    const resolveCode = (code) => nonStandardToStandard[code] || code;
+
+    // Merged stop map: DataMall takes priority for overlapping codes;
+    // LTA website fills in valid special stops (Premium/Shuttle etc.)
     const allStops = {}; // code → { id, Name, Road, cords, Services: Set }
 
     for (const [code, s] of Object.entries(ltaStopMap)) {
-        // Skip non-standard codes that will be replaced by a standard one
         if (nonStandardToStandard[code]) continue;
+        if (!isValidCoord(s.lat, s.lng)) {
+            console.warn(
+                `  [Stops] Skipping LTA stop ${code} ("${s.name}") with invalid coordinates (${s.lat}, ${s.lng})`
+            );
+            continue;
+        }
         allStops[code] = {
             id: code,
-            Name: s.name,
-            Road: '',            // LTA website XML doesn't provide road names
-            cords: [s.lng, s.lat],
+            Name: s.name || code,
+            Road: '',
+            cords: [Number(s.lng), Number(s.lat)],
             Services: new Set(),
         };
     }
     for (const [code, s] of Object.entries(dmStopMap)) {
+        if (!isValidCoord(s.Latitude, s.Longitude)) {
+            console.warn(
+                `  [Stops] Skipping DataMall stop ${code} ("${s.Description}") with invalid coordinates (${s.Latitude}, ${s.Longitude})`
+            );
+            continue;
+        }
         allStops[code] = {
             id: s.BusStopCode,
-            Name: s.Description,
-            Road: s.RoadName,
-            cords: [s.Longitude, s.Latitude],
+            Name: s.Description || s.BusStopCode,
+            Road: s.RoadName || '',
+            cords: [Number(s.Longitude), Number(s.Latitude)],
             Services: new Set(),
         };
     }
 
-    // Quick lookup: stop code → stop name (for service name derivation)
     const stopNameMap = {};
     for (const [code, s] of Object.entries(allStops)) {
         stopNameMap[code] = s.Name;
@@ -210,8 +651,7 @@ async function parseBusData() {
 
     // ── 2. Build DataMall service → directions metadata ──────────────────────
 
-    // Group DataMall services by ServiceNo
-    const dmServicesByNo = {}; // serviceNo → [ { Direction, OriginCode, DestinationCode, LoopDesc, Category }, ... ]
+    const dmServicesByNo = {};
     for (const s of dmServicesRaw) {
         if (!dmServicesByNo[s.ServiceNo]) dmServicesByNo[s.ServiceNo] = [];
         dmServicesByNo[s.ServiceNo].push(s);
@@ -219,35 +659,52 @@ async function parseBusData() {
 
     // ── 3. Build DataMall route stop sequences ───────────────────────────────
 
-    // Group route records by ServiceNo + Direction, sorted by StopSequence
-    const dmRoutesByNo = {}; // serviceNo → { 1: string[], 2: string[] }
+    const dmRoutesByNo = {};
     for (const r of dmRoutesRaw) {
         const svc = r.ServiceNo;
-        const dir = r.Direction;
+        const dir = Number(r.Direction) || 1;
         if (!dmRoutesByNo[svc]) dmRoutesByNo[svc] = {};
         if (!dmRoutesByNo[svc][dir]) dmRoutesByNo[svc][dir] = [];
-        dmRoutesByNo[svc][dir].push({ seq: r.StopSequence, code: r.BusStopCode });
+        dmRoutesByNo[svc][dir].push({ seq: Number(r.StopSequence), code: r.BusStopCode });
     }
-    // Sort and flatten each direction to an array of stop codes
     for (const svc of Object.keys(dmRoutesByNo)) {
         for (const dir of Object.keys(dmRoutesByNo[svc])) {
             dmRoutesByNo[svc][dir].sort((a, b) => a.seq - b.seq);
-            dmRoutesByNo[svc][dir] = dmRoutesByNo[svc][dir].map(r => r.code);
+            dmRoutesByNo[svc][dir] = dmRoutesByNo[svc][dir].map((r) => r.code);
         }
     }
 
     // ── 4. Build services output ─────────────────────────────────────────────
 
     console.log('[Parser] Building services...');
-    const servicesOutput = {}; // { serviceNo → { name, routes } }
+    const servicesOutput = {};
+    const serviceDirNumbers = {}; // svcKey -> ordered array of direction numbers matching servicesOutput[svcKey].routes
 
     // 4a. DataMall services (Trunk, Feeder, Express, City-Link, etc.)
     for (const [svcNo, dirs] of Object.entries(dmServicesByNo)) {
         const routeDirs = dmRoutesByNo[svcNo] || {};
+        const sortedDirs = Object.keys(routeDirs)
+            .map(Number)
+            .sort((a, b) => a - b);
+
         const routes = [];
-        for (const dir of [1, 2]) {
-            if (routeDirs[dir] && routeDirs[dir].length > 0) {
-                routes.push(routeDirs[dir]);
+        const dirNums = [];
+        for (const dir of sortedDirs) {
+            const rawSeq = routeDirs[dir] || [];
+            const validSeq = [];
+            const stripped = [];
+            for (const code of rawSeq) {
+                if (allStops[code]) validSeq.push(code);
+                else stripped.push(code);
+            }
+            if (stripped.length > 0) {
+                console.warn(
+                    `  [Routes] Stripped ${stripped.length} unresolved stop(s) from DataMall service ${svcNo} dir ${dir}: ${stripped.join(', ')}`
+                );
+            }
+            if (validSeq.length > 0) {
+                routes.push(validSeq);
+                dirNums.push(dir);
             }
         }
         if (routes.length === 0) continue;
@@ -255,36 +712,49 @@ async function parseBusData() {
         const name = buildServiceName(svcNo, dirs, stopNameMap);
         const type = mapBusType(dirs[0].Category);
         servicesOutput[svcNo] = { name, type, routes };
+        serviceDirNumbers[svcNo] = dirNums;
     }
 
     // 4b. LTA-only special services (Premium, City Direct, Shuttle)
-    // Note: shuttle services (SHUTTLEATTRACTIONS/SHUTTLEHOSPITALS) use their
-    // description as the key in ltaRoutesRaw; for those, the key IS the name.
     for (const [key, info] of Object.entries(ltaRoutesRaw)) {
-        // Use the key exactly as provided by ltaRoutesRaw for the final output.
-        // This means shuttles will be keyed by their description string.
         if (servicesOutput[key]) continue;
-        if (!info.directions || info.directions.length === 0) continue;
+        if (!info || !Array.isArray(info.directions) || info.directions.length === 0) continue;
 
-        // Apply stop code deduplication to each direction's stop list
-        const routes = info.directions
-            .map(d => (d.stops || []).map(resolveCode))
-            .filter(s => s.length > 0);
+        const routes = [];
+        const dirNums = [];
+
+        info.directions.forEach((d, idx) => {
+            const resolved = (d.stops || []).map(resolveCode);
+            const validSeq = [];
+            const stripped = [];
+            for (const code of resolved) {
+                if (allStops[code]) validSeq.push(code);
+                else stripped.push(code);
+            }
+            if (stripped.length > 0) {
+                console.warn(
+                    `  [Routes] Stripped ${stripped.length} unresolved ghost stop(s) from special service "${key}" dir ${idx + 1}: ${stripped.join(', ')}`
+                );
+            }
+            if (validSeq.length >= 2) {
+                routes.push(validSeq);
+                dirNums.push(idx + 1);
+            }
+        });
 
         if (routes.length === 0) continue;
 
-        // If the key differs from the original LTA number, it means the fetcher 
-        // correctly mapped this service to use its description as the key.
         const isDescriptionKey = key !== info.number;
         const name = isDescriptionKey
             ? key
-            : (info.description || buildSpecialServiceName(key, info.directions));
+            : info.description || buildSpecialServiceName(key, info.directions);
 
         servicesOutput[key] = {
             name,
             type: mapBusType(info.category),
-            routes
+            routes,
         };
+        serviceDirNumbers[key] = dirNums;
 
         if (info.fare) servicesOutput[key].fare = info.fare;
         if (info.schedule) servicesOutput[key].schedule = info.schedule;
@@ -300,15 +770,6 @@ async function parseBusData() {
             for (const stopCode of route) {
                 if (allStops[stopCode]) {
                     allStops[stopCode].Services.add(svcNo);
-                } else {
-                    // Stop not in our maps yet — create a placeholder
-                    allStops[stopCode] = {
-                        id: stopCode,
-                        Name: stopCode,
-                        Road: '',
-                        cords: [],
-                        Services: new Set([svcNo]),
-                    };
                 }
             }
         }
@@ -320,11 +781,11 @@ async function parseBusData() {
 
     // Output all DataMall stops + any special stops that appear in service routes
     const stopsOutput = Object.values(allStops)
-        .filter(s => dmStopMap[s.id] || s.Services.size > 0) // only stops with data or used by a service
-        .map(s => ({
+        .filter((s) => (dmStopMap[s.id] || s.Services.size > 0) && Array.isArray(s.cords) && s.cords.length === 2)
+        .map((s) => ({
             id: s.id,
             Name: s.Name,
-            Road: s.Road,
+            Road: s.Road || '',
             cords: s.cords,
             Services: [...s.Services].sort(sortServiceNumbers),
         }))
@@ -336,19 +797,31 @@ async function parseBusData() {
 
     console.log('[Parser] Building first & last bus timings by stop...');
     const firstLastTimingsOutput = {};
-    // Build max sequence map per service + direction
+
+    const minSeqMap = {};
     const maxSeqMap = {};
     for (const r of dmRoutesRaw) {
-        const key = `${r.ServiceNo}:${r.Direction}`;
-        if (!maxSeqMap[key] || r.StopSequence > maxSeqMap[key]) {
-            maxSeqMap[key] = r.StopSequence;
+        const dir = Number(r.Direction) || 1;
+        const seq = Number(r.StopSequence);
+        const key = `${r.ServiceNo}:${dir}`;
+        if (minSeqMap[key] === undefined || seq < minSeqMap[key]) {
+            minSeqMap[key] = seq;
+        }
+        if (maxSeqMap[key] === undefined || seq > maxSeqMap[key]) {
+            maxSeqMap[key] = seq;
         }
     }
+
+    const cleanTiming = (val) => {
+        if (typeof val !== 'string') return '-';
+        const trimmed = val.trim();
+        return trimmed || '-';
+    };
 
     const timingsByStopAndService = {};
     for (const r of dmRoutesRaw) {
         const stopCode = r.BusStopCode;
-        if (!stopCode) continue;
+        if (!stopCode || !allStops[stopCode]) continue;
 
         if (!timingsByStopAndService[stopCode]) {
             timingsByStopAndService[stopCode] = {};
@@ -358,21 +831,21 @@ async function parseBusData() {
         }
 
         timingsByStopAndService[stopCode][r.ServiceNo].push({
-            rawDir: r.Direction,
-            seq: r.StopSequence,
-            busStopCode: r.BusStopCode,
+            rawDir: Number(r.Direction) || 1,
+            seq: Number(r.StopSequence),
+            busStopCode: stopCode,
             serviceNo: r.ServiceNo,
             WD: {
-                First: r.WD_FirstBus || '-',
-                Last: r.WD_LastBus || '-',
+                First: cleanTiming(r.WD_FirstBus),
+                Last: cleanTiming(r.WD_LastBus),
             },
             SAT: {
-                First: r.SAT_FirstBus || '-',
-                Last: r.SAT_LastBus || '-',
+                First: cleanTiming(r.SAT_FirstBus),
+                Last: cleanTiming(r.SAT_LastBus),
             },
             'SUN / PH': {
-                First: r.SUN_FirstBus || '-',
-                Last: r.SUN_LastBus || '-',
+                First: cleanTiming(r.SUN_FirstBus),
+                Last: cleanTiming(r.SUN_LastBus),
             },
         });
     }
@@ -383,10 +856,17 @@ async function parseBusData() {
 
         for (const svcNo of sortedServices) {
             const items = serviceMap[svcNo];
-            items.sort((a, b) => (a.rawDir - b.rawDir) || (a.seq - b.seq));
+            items.sort((a, b) => a.rawDir - b.rawDir || a.seq - b.seq);
 
             items.forEach((item, index) => {
-                const label = buildFirstLastLabel(item, items, dmServicesByNo, stopNameMap, maxSeqMap);
+                const label = buildFirstLastLabel(
+                    item,
+                    items,
+                    dmServicesByNo,
+                    stopNameMap,
+                    minSeqMap,
+                    maxSeqMap
+                );
                 firstLastTimingsOutput[stopCode].push({
                     serviceNo: svcNo,
                     direction: index + 1,
@@ -408,29 +888,81 @@ async function parseBusData() {
         } catch (e) {
             console.warn(`[Parser] Warning: Failed to read ${RAW.routeLines}: ${e.message}`);
         }
+    } else if (TESTING_MODE) {
+        console.warn(`[Parser] TESTING_MODE=true and ${RAW.routeLines} is missing; skipping route line generation.`);
     } else {
         routeLinesRaw = await fetchBusRouteLines();
     }
 
     const routeLinesOutput = {};
     const sortedServices = Object.keys(servicesOutput).sort(sortServiceNumbers);
+    let reversedFixedCount = 0;
+    let debloatedCount = 0;
 
     for (const svcNo of sortedServices) {
         const svcMeta = servicesOutput[svcNo];
-        const polys = routeLinesRaw[svcNo] || [];
-        if (polys.length === 0) continue;
+        const rawEntry = routeLinesRaw[svcNo];
+        if (!rawEntry) continue;
 
+        // Support explicit direction-keyed object { "1": "...", "2": "..." } as well as legacy array
+        let dirPolyPairs = [];
+        if (Array.isArray(rawEntry)) {
+            rawEntry.forEach((poly, idx) => {
+                if (typeof poly === 'string' && poly.length > 0) {
+                    dirPolyPairs.push({ dirNum: idx + 1, poly });
+                }
+            });
+        } else if (typeof rawEntry === 'object') {
+            dirPolyPairs = Object.entries(rawEntry)
+                .map(([k, poly]) => ({ dirNum: Number(k), poly }))
+                .filter((x) => Number.isFinite(x.dirNum) && typeof x.poly === 'string' && x.poly.length > 0)
+                .sort((a, b) => a.dirNum - b.dirNum);
+        }
+
+        if (dirPolyPairs.length === 0) continue;
+
+        const dirNums = serviceDirNumbers[svcNo] || svcMeta.routes.map((_, idx) => idx + 1);
         const routesList = [];
-        for (let i = 0; i < polys.length; i++) {
-            const poly = polys[i];
-            if (!poly) continue;
 
-            const dirNum = i + 1;
-            const label = buildRouteDirectionLabel(svcNo, svcMeta, i, stopNameMap);
+        for (const { dirNum, poly } of dirPolyPairs) {
+            // Collapse any bloat cycles present in an unpruned cache
+            let cleanPoly = poly;
+            try {
+                const decoded = polyline.decode(poly);
+                const collapsed = collapseBloatCycles(decoded);
+                if (collapsed.length < decoded.length && collapsed.length >= 2) {
+                    cleanPoly = polyline.encode(collapsed);
+                    debloatedCount++;
+                }
+            } catch {
+                // leave cleanPoly as-is
+            }
+
+            // Find matching route sequence index for this explicit direction number
+            let routeIdx = dirNums.indexOf(dirNum);
+            if (routeIdx === -1 && dirNum - 1 < svcMeta.routes.length) {
+                routeIdx = dirNum - 1;
+            }
+            const routeSeq = routeIdx >= 0 ? svcMeta.routes[routeIdx] : null;
+            const orientedPoly = routeSeq
+                ? orientPolylineToStops(cleanPoly, routeSeq, allStops)
+                : cleanPoly;
+
+            if (orientedPoly !== cleanPoly) {
+                reversedFixedCount++;
+            }
+
+            const label = buildRouteDirectionLabel(
+                svcNo,
+                svcMeta,
+                routeIdx >= 0 ? routeIdx : dirNum - 1,
+                stopNameMap
+            );
+
             routesList.push({
                 direction: dirNum,
                 name: label,
-                polyline: poly,
+                polyline: orientedPoly,
             });
         }
 
@@ -439,27 +971,148 @@ async function parseBusData() {
         }
     }
 
+    if (debloatedCount > 0) {
+        console.log(`  Collapsed bloat cycles on ${debloatedCount} cached bus polyline(s)`);
+    }
+    if (reversedFixedCount > 0) {
+        console.log(`  Fixed orientation on ${reversedFixedCount} reversed bus polyline(s)`);
+    }
+
+    // 8b. Short-trip parent polyline slicing recovery for incomplete (<85%) variants
+    let shortTripRecoveredCount = 0;
+    for (const [svcNo, routesList] of Object.entries(routeLinesOutput)) {
+        const baseSvc = svcNo.replace(/[A-Z]$/i, '');
+        if (baseSvc === svcNo || !servicesOutput[baseSvc] || !routeLinesOutput[baseSvc]) {
+            continue;
+        }
+
+        const svcMeta = servicesOutput[svcNo];
+        const dirNums = serviceDirNumbers[svcNo] || svcMeta.routes.map((_, idx) => idx + 1);
+        const baseMeta = servicesOutput[baseSvc];
+        const baseDirNums =
+            serviceDirNumbers[baseSvc] || baseMeta.routes.map((_, idx) => idx + 1);
+
+        for (const entry of routesList) {
+            let routeIdx = dirNums.indexOf(entry.direction);
+            if (routeIdx === -1 && entry.direction - 1 < svcMeta.routes.length) {
+                routeIdx = entry.direction - 1;
+            }
+            const routeSeq = routeIdx >= 0 ? svcMeta.routes[routeIdx] : null;
+            if (!routeSeq || routeSeq.length < 2) continue;
+
+            const stopPts = collectStopCoords(routeSeq, allStops);
+            if (stopPts.length < 2) continue;
+
+            let existingPts = [];
+            try {
+                existingPts = polyline.decode(entry.polyline);
+            } catch {}
+            const existingCov = computeStopCoverage(existingPts, stopPts, 300);
+            const existingFirstDist = existingPts.length
+                ? pointToPolylineMeters(stopPts[0][0], stopPts[0][1], existingPts)
+                : Infinity;
+            const existingLastDist = existingPts.length
+                ? pointToPolylineMeters(
+                      stopPts[stopPts.length - 1][0],
+                      stopPts[stopPts.length - 1][1],
+                      existingPts
+                  )
+                : Infinity;
+            const needsRecovery =
+                existingCov < 0.85 || existingFirstDist > 500 || existingLastDist > 500;
+            if (!needsRecovery) continue;
+
+            for (let bIdx = 0; bIdx < baseMeta.routes.length; bIdx++) {
+                const baseRoute = baseMeta.routes[bIdx];
+                if (!Array.isArray(baseRoute) || baseRoute.length < routeSeq.length) continue;
+
+                let isContigSubseq = false;
+                for (let s = 0; s <= baseRoute.length - routeSeq.length; s++) {
+                    let ok = true;
+                    for (let k = 0; k < routeSeq.length; k++) {
+                        if (baseRoute[s + k] !== routeSeq[k]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        isContigSubseq = true;
+                        break;
+                    }
+                }
+                if (!isContigSubseq) continue;
+
+                const baseDirNum = baseDirNums[bIdx] !== undefined ? baseDirNums[bIdx] : bIdx + 1;
+                const baseLineEntry = routeLinesOutput[baseSvc].find(
+                    (x) => x.direction === baseDirNum
+                );
+                if (!baseLineEntry || !baseLineEntry.polyline) continue;
+
+                let basePts;
+                try {
+                    basePts = polyline.decode(baseLineEntry.polyline);
+                } catch {
+                    continue;
+                }
+                if (computeStopCoverage(basePts, stopPts, 300) < 0.9) continue;
+
+                const slicedPts = sliceParentPolylineForStops(basePts, stopPts);
+                if (!slicedPts) continue;
+
+                const slicedCov = computeStopCoverage(slicedPts, stopPts, 300);
+                if (slicedCov >= 0.9) {
+                    entry.polyline = polyline.encode(slicedPts);
+                    shortTripRecoveredCount++;
+                    console.log(
+                        `  [Short-trip] Recovered ${svcNo} dir ${entry.direction} by slicing parent ${baseSvc} dir ${baseDirNum}: coverage ${(existingCov * 100).toFixed(1)}% -> ${(slicedCov * 100).toFixed(1)}% (${slicedPts.length} pts)`
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    if (shortTripRecoveredCount > 0) {
+        console.log(`  Recovered ${shortTripRecoveredCount} short-trip polyline(s) from parent service`);
+    }
+
     // ── 9. Write output ───────────────────────────────────────────────────────
 
     console.log('[Parser] Writing output files...');
-    fs.writeFileSync(OUT.stops, JSON.stringify(stopsOutput), 'utf8');
-    fs.writeFileSync(OUT.services, JSON.stringify(servicesOutput), 'utf8');
-    fs.writeFileSync(OUT.firstLastTimings, JSON.stringify(firstLastTimingsOutput), 'utf8');
-    fs.writeFileSync(OUT.routeLines, JSON.stringify(routeLinesOutput), 'utf8');
+    atomicWriteJSON(OUT.stops, stopsOutput);
+    atomicWriteJSON(OUT.services, servicesOutput);
+    atomicWriteJSON(OUT.firstLastTimings, firstLastTimingsOutput);
+    atomicWriteJSON(OUT.routeLines, routeLinesOutput);
 
-    fs.rmSync(OUT.firstLastTimingsDir, { recursive: true, force: true });
-    fs.mkdirSync(OUT.firstLastTimingsDir, { recursive: true });
+    atomicWriteSplitDir(OUT.firstLastTimingsDir, (tmpDir) => {
+        for (const [stopCode, timings] of Object.entries(firstLastTimingsOutput)) {
+            fs.writeFileSync(
+                path.join(tmpDir, `${sanitizeFilename(stopCode)}.json`),
+                JSON.stringify(timings),
+                'utf8'
+            );
+        }
+    });
 
-    for (const [stopCode, timings] of Object.entries(firstLastTimingsOutput)) {
-        fs.writeFileSync(path.join(OUT.firstLastTimingsDir, `${stopCode}.json`), JSON.stringify(timings), 'utf8');
-    }
+    atomicWriteSplitDir(OUT.routeLinesDir, (tmpDir) => {
+        const usedRouteFilenames = new Set();
+        for (const [svcNo, routeData] of Object.entries(routeLinesOutput)) {
+            let baseName = sanitizeFilename(svcNo);
+            if (!baseName) baseName = 'unnamed';
+            let finalName = baseName;
+            let suffix = 2;
+            while (usedRouteFilenames.has(finalName.toLowerCase())) {
+                finalName = `${baseName}_${suffix++}`;
+            }
+            usedRouteFilenames.add(finalName.toLowerCase());
 
-    fs.rmSync(OUT.routeLinesDir, { recursive: true, force: true });
-    fs.mkdirSync(OUT.routeLinesDir, { recursive: true });
-
-    for (const [svcNo, routeData] of Object.entries(routeLinesOutput)) {
-        fs.writeFileSync(path.join(OUT.routeLinesDir, `${svcNo}.json`), JSON.stringify(routeData), 'utf8');
-    }
+            fs.writeFileSync(
+                path.join(tmpDir, `${finalName}.json`),
+                JSON.stringify(routeData),
+                'utf8'
+            );
+        }
+    });
 
     console.log(`  ✓ Stops              → ${OUT.stops}`);
     console.log(`  ✓ Services           → ${OUT.services}`);
@@ -468,7 +1121,9 @@ async function parseBusData() {
     console.log(`  ✓ Route Lines        → ${OUT.routeLines}`);
     console.log(`  ✓ Per-Bus Route Lines→ ${OUT.routeLinesDir}`);
     console.log('\n✅ Done!');
-    console.log(`   ${stopsOutput.length} stops, ${Object.keys(servicesOutput).length} services, ${Object.keys(routeLinesOutput).length} route line entries`);
+    console.log(
+        `   ${stopsOutput.length} stops, ${Object.keys(servicesOutput).length} services, ${Object.keys(routeLinesOutput).length} route line entries`
+    );
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -497,11 +1152,11 @@ function buildRouteDirectionLabel(svcNo, svcMeta, dirIndex, stopNameMap) {
 
     if (svcMeta.name) {
         if (svcMeta.name.includes('⇄')) {
-            const parts = svcMeta.name.split('⇄').map(s => s.trim());
+            const parts = svcMeta.name.split('⇄').map((s) => s.trim());
             if (dirIndex === 0 && parts[1]) return `Towards ${parts[1]}`;
             if (dirIndex === 1 && parts[0]) return `Towards ${parts[0]}`;
         } else if (svcMeta.name.includes('⟲')) {
-            const parts = svcMeta.name.split('⟲').map(s => s.trim());
+            const parts = svcMeta.name.split('⟲').map((s) => s.trim());
             if (parts[1]) return `Towards ${parts[1]}`;
         }
         return `Towards ${svcMeta.name}`;
@@ -517,8 +1172,8 @@ function buildRouteDirectionLabel(svcNo, svcMeta, dirIndex, stopNameMap) {
  *   "Origin ⟲ Loop Point"   for loop/one-directional services
  */
 function buildServiceName(svcNo, dirs, stopNameMap) {
-    const dir1 = dirs.find(d => d.Direction === 1);
-    const dir2 = dirs.find(d => d.Direction === 2);
+    const dir1 = dirs.find((d) => d.Direction === 1);
+    const dir2 = dirs.find((d) => d.Direction === 2);
 
     if (!dir1) return svcNo;
 
@@ -537,12 +1192,9 @@ function buildServiceName(svcNo, dirs, stopNameMap) {
 
 /**
  * Build a name for special services from direction name strings.
- * LTA direction names are like "From Buangkok Crescent to Marina Boulevard"
- * or "(Morning Peak) Tampines Avenue 9 to Airline Road"
  */
 function buildSpecialServiceName(svcNo, directions) {
     if (!directions || directions.length === 0) return svcNo;
-    // Use first direction's name if available
     const firstName = directions[0].name;
     if (firstName) return firstName;
     return svcNo;
@@ -575,85 +1227,121 @@ function mapBusType(category) {
 
 /**
  * Sort service numbers naturally:
- * Numeric services first (2, 7, 10, 65, 107...),
- * then alphanumeric (2e, 12e, 145A...),
- * then special services (-P11, -S23...).
+ * Numeric-prefixed services sorted by leading integer (with lexicographic tie-breaker
+ * for variants like "2" vs "2e", "145" vs "145A"), followed by non-numeric / special
+ * services sorted lexicographically.
  */
 function sortServiceNumbers(a, b) {
-    const numA = parseInt(a, 10);
-    const numB = parseInt(b, 10);
-    if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+    const strA = String(a);
+    const strB = String(b);
+    const numA = parseInt(strA, 10);
+    const numB = parseInt(strB, 10);
+    if (!isNaN(numA) && !isNaN(numB)) {
+        if (numA !== numB) return numA - numB;
+        return strA.localeCompare(strB);
+    }
     if (!isNaN(numA)) return -1;
     if (!isNaN(numB)) return 1;
-    return a.localeCompare(b);
+    return strA.localeCompare(strB);
+}
+
+function formatOrdinal(n) {
+    const mod100 = n % 100;
+    if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+    switch (n % 10) {
+        case 1:
+            return `${n}st`;
+        case 2:
+            return `${n}nd`;
+        case 3:
+            return `${n}rd`;
+        default:
+            return `${n}th`;
+    }
 }
 
 /**
  * Build user-facing label for a first/last bus timing record.
- * Handles Two-Direction services (Cases 1 & 2) and Loop services (Cases 3, 4 & 5).
+ * Handles two-direction services and arbitrary-visit loop/double-loop services
+ * (including 2, 3, 4, 6+ visits per stop such as Svc 358 @ 77009 and Svc 382 @ 65009).
  */
-function buildFirstLastLabel(item, allVisits, dmServicesByNo, stopNameMap, maxSeqMap) {
+function buildFirstLastLabel(item, allVisits, dmServicesByNo, stopNameMap, minSeqMap, maxSeqMap) {
     const svcNo = item.serviceNo;
     const dirs = dmServicesByNo[svcNo] || [];
-    const dir1 = dirs.find(d => d.Direction === 1);
-    const dir2 = dirs.find(d => d.Direction === 2);
+    const dir1 = dirs.find((d) => d.Direction === 1);
+    const dir2 = dirs.find((d) => d.Direction === 2);
 
-    const isTwoDirection = dir1 && dir2 && dir1.OriginCode !== dir1.DestinationCode;
+    const isTwoDirection = Boolean(dir1 && dir2 && dir1.OriginCode !== dir1.DestinationCode);
+    const minSeq = minSeqMap[`${svcNo}:${item.rawDir}`];
+    const maxSeq = maxSeqMap[`${svcNo}:${item.rawDir}`];
 
     if (isTwoDirection) {
-        // Case 1 & Case 2: Two direction services
-        const currentDirMeta = dirs.find(d => d.Direction === item.rawDir);
+        const currentDirMeta = dirs.find((d) => d.Direction === item.rawDir);
         const destCode = currentDirMeta ? currentDirMeta.DestinationCode : '';
         const destName = stopNameMap[destCode] || destCode;
         const currentStopName = stopNameMap[item.busStopCode] || item.busStopCode;
-        const maxSeq = maxSeqMap[`${svcNo}:${item.rawDir}`];
 
-        if (item.seq === 1) {
-            // Case 1: Bus departing origin interchange
+        if (item.seq === minSeq) {
             return `Departing for ${destName}`;
-        } else if (item.seq === maxSeq) {
-            // Case 1: Bus terminating / arriving back at destination interchange
+        }
+        if (item.seq === maxSeq) {
             return `Arriving at ${currentStopName}`;
-        } else {
-            // Case 2: Intermediate / Non-interchange stop
-            return `Towards ${destName}`;
         }
-    } else {
-        // Case 3, Case 4, Case 5: Single direction loop services
-        const originCode = dir1 ? dir1.OriginCode : '';
-        const originName = stopNameMap[originCode] || originCode;
-        const loopDesc = dir1 ? dir1.LoopDesc : '';
-        const targetDesc = loopDesc || stopNameMap[dir1?.DestinationCode] || originName;
-
-        const sortedVisits = [...allVisits].sort((a, b) => a.rawDir - b.rawDir || a.seq - b.seq);
-        const visitIndex = sortedVisits.findIndex(v => v.rawDir === item.rawDir && v.seq === item.seq);
-
-        if (allVisits.length === 3) {
-            // Case 4: 3 visits at origin interchange
-            if (visitIndex === 0) return `Departing from ${originName}`;
-            if (visitIndex === 1) return `2nd visit`;
-            if (visitIndex === 2) return `Arriving at ${originName}`;
-        } else if (allVisits.length === 2) {
-            // Case 3: 2 visits
-            const maxSeq = maxSeqMap[`${svcNo}:${item.rawDir}`];
-            const isOriginStop = item.busStopCode === originCode || item.seq === 1 || item.seq === maxSeq;
-
-            if (isOriginStop) {
-                if (visitIndex === 0) return `Departing from ${originName}`;
-                if (visitIndex === 1) return `Arriving at ${originName}`;
-            } else {
-                if (visitIndex === 0) return `First visit`;
-                if (visitIndex === 1) return `Second visit`;
-            }
-        } else if (allVisits.length === 4) {
-            // 4 visits (e.g. Svc 382 at Punggol Int)
-            if (item.seq === 1) return `Departing from ${originName}`;
-            return `Arriving at ${originName}`;
-        }
-
-        // Single visit at mid-route loop stop
-        return `Towards ${targetDesc}`;
+        return `Towards ${destName}`;
     }
+
+    // Loop / single-direction / figure-8 double-loop service
+    const currentDirMeta = dirs.find((d) => d.Direction === item.rawDir) || dir1;
+    const originCode = currentDirMeta ? currentDirMeta.OriginCode : '';
+    const originName = stopNameMap[originCode] || originCode;
+    const loopDesc = currentDirMeta ? currentDirMeta.LoopDesc : '';
+    const targetDesc = loopDesc || stopNameMap[currentDirMeta && currentDirMeta.DestinationCode] || originName;
+
+    const uniqueDirs = [...new Set(allVisits.map((v) => v.rawDir))].sort((a, b) => a - b);
+    const dirIdx = uniqueDirs.indexOf(item.rawDir);
+    const loopSuffix = uniqueDirs.length > 1 ? ` (Loop ${dirIdx + 1})` : '';
+
+    const visitsInDir = allVisits
+        .filter((v) => v.rawDir === item.rawDir)
+        .sort((a, b) => a.seq - b.seq);
+    const posInDir = visitsInDir.findIndex((v) => v.seq === item.seq);
+
+    if (visitsInDir.length === 1) {
+        if (item.seq === minSeq && item.busStopCode === originCode) {
+            return `Departing from ${originName}${loopSuffix}`;
+        }
+        if (item.seq === maxSeq && item.busStopCode === originCode) {
+            return `Arriving at ${originName}${loopSuffix}`;
+        }
+        return `Towards ${targetDesc}${loopSuffix}`;
+    }
+
+    // Multiple visits within the same direction
+    if (item.seq === minSeq) {
+        return `Departing from ${originName}${loopSuffix}`;
+    }
+    if (item.seq === maxSeq) {
+        return `Arriving at ${originName}${loopSuffix}`;
+    }
+
+    // Intermediate visit(s) in a multi-visit loop
+    if (visitsInDir.length === 2 && item.busStopCode !== originCode) {
+        return (posInDir === 0 ? 'First visit' : 'Second visit') + loopSuffix;
+    }
+
+    return `${formatOrdinal(posInDir + 1)} visit${loopSuffix}`;
 }
 
-module.exports = { parseBusData, runBusPipeline, mapBusType };
+module.exports = {
+    parseBusData,
+    runBusPipeline,
+    mapBusType,
+    sanitizeFilename,
+    sanitizeRouteFilename: sanitizeFilename,
+    orientPolylineToStops,
+    computeMonotoneProgress,
+    computeStepDirectionScore,
+    sliceParentPolylineForStops,
+    sortServiceNumbers,
+    buildFirstLastLabel,
+};

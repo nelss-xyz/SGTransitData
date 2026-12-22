@@ -12,60 +12,82 @@
 
 'use strict';
 
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
 
-const https = require('https');
-const fs    = require('fs');
-const path  = require('path');
+const fs = require('fs');
+const path = require('path');
+const { fetchTextWithRetry, atomicWriteJSON, sleep } = require('./httpUtils');
 
-const DATAMALL_KEY      = process.env.LTA_ACCOUNT_KEY || '';
-const DATAMALL_BASE     = 'https://datamall2.mytransport.sg/ltaodataservice';
-const PAGE_SIZE         = 500;
+const DATAMALL_BASE = 'https://datamall2.mytransport.sg/ltaodataservice';
+const PAGE_SIZE = 500;
+const MAX_PAGES = 200;
+const PAGE_DELAY_MS = 75;
+const REQUEST_TIMEOUT_MS = 20000;
+const MAX_RETRIES = 4;
 
-const RAW_DIR   = path.resolve(__dirname, '../../../Data/Raw/bus');
-const STOPS_OUT    = path.join(RAW_DIR, 'datamall_stops.json');
+const RAW_DIR = path.resolve(__dirname, '../../../Data/Raw/bus');
+const STOPS_OUT = path.join(RAW_DIR, 'datamall_stops.json');
 const SERVICES_OUT = path.join(RAW_DIR, 'datamall_services.json');
-const ROUTES_OUT   = path.join(RAW_DIR, 'datamall_routes.json');
+const ROUTES_OUT = path.join(RAW_DIR, 'datamall_routes.json');
 
 // ─── HTTP helper ─────────────────────────────────────────────────────────────
 
-function fetchJSON(url, headers = {}) {
-    return new Promise((resolve, reject) => {
-        const req = https.get(url, { headers }, (res) => {
-            if (res.statusCode !== 200) {
-                return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
-            }
-            const chunks = [];
-            res.on('data', c => chunks.push(c));
-            res.on('end',  () => {
-                try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-                catch(e) { reject(e); }
-            });
-        });
-        req.on('error', reject);
+async function fetchJSON(url, headers = {}) {
+    const raw = await fetchTextWithRetry(url, {
+        maxRetries: MAX_RETRIES,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        headers,
+        retry403: false,
+        logPrefix: '[DataMall]',
     });
+
+    let data;
+    try {
+        data = JSON.parse(raw);
+    } catch (err) {
+        throw new Error(`Invalid JSON response for ${url}: ${err.message}`);
+    }
+
+    if (data && (data.fault || data['odata.error'])) {
+        const msg = JSON.stringify(data.fault || data['odata.error']);
+        throw new Error(`DataMall API fault for ${url}: ${msg}`);
+    }
+
+    if (!data || !Array.isArray(data.value)) {
+        throw new Error(`Unexpected DataMall payload (missing array "value") for ${url}`);
+    }
+
+    return data;
 }
 
 // ─── Paginated DataMall fetch ─────────────────────────────────────────────────
 
 async function fetchAll(endpoint) {
-    if (!DATAMALL_KEY) {
-        throw new Error('LTA_ACCOUNT_KEY is not set in your .env file.');
+    const accountKey = (process.env.LTA_ACCOUNT_KEY || '').trim();
+    if (!accountKey) {
+        throw new Error('LTA_ACCOUNT_KEY is not set in your environment / .env file.');
     }
-    const headers = { AccountKey: DATAMALL_KEY, accept: 'application/json' };
+
+    const headers = { AccountKey: accountKey, accept: 'application/json' };
     const results = [];
     let skip = 0;
-    while (true) {
-        const url  = `${DATAMALL_BASE}/${endpoint}?$skip=${skip}`;
+
+    for (let pageNum = 1; pageNum <= MAX_PAGES; pageNum++) {
+        const url = `${DATAMALL_BASE}/${endpoint}?$skip=${skip}`;
         const data = await fetchJSON(url, headers);
-        const page = data.value || [];
+        const page = data.value;
         results.push(...page);
         process.stdout.write(`\r  ${endpoint}: fetched ${results.length} records...`);
-        if (page.length < PAGE_SIZE) break;
+        if (page.length < PAGE_SIZE) {
+            console.log(); // newline
+            return results;
+        }
         skip += PAGE_SIZE;
+        await sleep(PAGE_DELAY_MS);
     }
-    console.log(); // newline
-    return results;
+
+    console.log();
+    throw new Error(`DataMall pagination exceeded safety limit (${MAX_PAGES} pages) for ${endpoint}`);
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -79,18 +101,28 @@ async function fetchDatamallBusData() {
 
     // Fetch all three endpoints in sequence (DataMall rate limits apply)
     const stops = await fetchAll('BusStops');
-    fs.writeFileSync(STOPS_OUT, JSON.stringify(stops), 'utf8');
+    if (stops.length === 0) throw new Error('DataMall returned 0 BusStops; refusing to overwrite cache.');
+    atomicWriteJSON(STOPS_OUT, stops);
     console.log(`  ✓ Saved ${stops.length} stops → ${STOPS_OUT}`);
 
     const services = await fetchAll('BusServices');
-    fs.writeFileSync(SERVICES_OUT, JSON.stringify(services), 'utf8');
+    if (services.length === 0) throw new Error('DataMall returned 0 BusServices; refusing to overwrite cache.');
+    atomicWriteJSON(SERVICES_OUT, services);
     console.log(`  ✓ Saved ${services.length} service records → ${SERVICES_OUT}`);
 
     const routes = await fetchAll('BusRoutes');
-    fs.writeFileSync(ROUTES_OUT, JSON.stringify(routes), 'utf8');
+    if (routes.length === 0) throw new Error('DataMall returned 0 BusRoutes; refusing to overwrite cache.');
+    atomicWriteJSON(ROUTES_OUT, routes);
     console.log(`  ✓ Saved ${routes.length} route-stop records → ${ROUTES_OUT}`);
 
     console.log('[DataMall] Done.\n');
+}
+
+if (require.main === module) {
+    fetchDatamallBusData().catch((err) => {
+        console.error('[DataMall] Fatal error:', err);
+        process.exit(1);
+    });
 }
 
 module.exports = { fetchDatamallBusData };
