@@ -8,6 +8,7 @@ require('dotenv').config({ quiet: true });
 const { REPO_ROOT, USER_AGENT, fetchWithRetry, atomicWriteJSON } = require('./httpUtils');
 
 const RAW_DIR = path.join(REPO_ROOT, 'Data/Raw/LTA');
+const RELATIONS_FILE = path.join(REPO_ROOT, 'Data/Raw/mrt/mrt_lines_station_relation_data.json');
 const OUTPUT_FILE = path.join(REPO_ROOT, 'Data/Raw/mrt/lta_spatial_data.json');
 
 const DATAMALL_GEO_BASE = 'https://datamall2.mytransport.sg/ltaodataservice/GeospatialWholeIsland';
@@ -215,6 +216,54 @@ async function parseLTASpatialData() {
     for (const [nameEn, stn] of Object.entries(stationsByName)) {
         for (const code of stn.codes) {
             codeToStationName[code.toUpperCase()] = nameEn;
+        }
+    }
+
+    // Supplement with live LTA station/line relations so newly opened stations
+    // missing from LTA's Excel file still match Boundaries and Exits shapefiles
+    if (fs.existsSync(RELATIONS_FILE)) {
+        try {
+            const lineRelations = JSON.parse(fs.readFileSync(RELATIONS_FILE, 'utf8'));
+            let seededCount = 0;
+            for (const lineRel of (Array.isArray(lineRelations) ? lineRelations : [])) {
+                const lineEn = String(lineRel.lineName ?? '').trim();
+                for (const stn of (lineRel.stations || [])) {
+                    const nameEn = String(stn.name ?? '').trim();
+                    let code = String(stn.code ?? '').trim().toUpperCase();
+                    if (!nameEn || !code) continue;
+                    if (code === 'CE1') code = 'CC34';
+                    else if (code === 'CE2') code = 'CC33';
+
+                    let matchKey = codeToStationName[code]
+                        || Object.keys(stationsByName).find((k) => k.toLowerCase() === nameEn.toLowerCase());
+
+                    if (!matchKey) {
+                        matchKey = nameEn;
+                        stationsByName[matchKey] = {
+                            nameEn,
+                            nameZh: '',
+                            codes: [],
+                            lines: [],
+                            boundaries: [],
+                            exits: [],
+                        };
+                        seededCount++;
+                    }
+
+                    if (!stationsByName[matchKey].codes.includes(code)) {
+                        stationsByName[matchKey].codes.push(code);
+                    }
+                    if (!stationsByName[matchKey].lines.some((l) => l.code === code)) {
+                        stationsByName[matchKey].lines.push({ code, lineEn, lineZh: '' });
+                    }
+                    codeToStationName[code] = matchKey;
+                }
+            }
+            if (seededCount > 0) {
+                console.log(`[LTA] Seeded ${seededCount} additional station(s) from live LTA line relations.`);
+            }
+        } catch (err) {
+            console.warn(`[LTA] Warning: failed to read ${RELATIONS_FILE} (${err.message}); using Excel codes only.`);
         }
     }
 

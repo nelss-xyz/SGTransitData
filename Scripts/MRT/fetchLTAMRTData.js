@@ -11,11 +11,15 @@ const MAX_FAILURE_RATIO = 0.05;
 
 function normalizeDayLabel(raw) {
     if (!raw || typeof raw !== 'string') return '';
-    return raw
+    let label = raw
         .replace(/\u00a0/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
         .replace(/\bMon\s*-\s*Fri\b/gi, 'Mon - Fri');
+    if (/^Sun(?:day)?$/i.test(label) || /^Sun\s*\/\s*PH$/i.test(label)) {
+        label = 'Sun / PH';
+    }
+    return label;
 }
 
 function cleanTimeString(raw) {

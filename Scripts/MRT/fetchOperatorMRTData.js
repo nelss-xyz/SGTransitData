@@ -9,6 +9,7 @@ const SBST_INFO_URL = 'https://www.sbstransit.com.sg/Service/TrainInformation';
 const SBST_TIMING_URL = 'https://www.sbstransit.com.sg/first-train-last-train';
 
 const LTA_SPATIAL_DATA_PATH = path.join(REPO_ROOT, 'Data/Raw/mrt/lta_spatial_data.json');
+const LINE_RELATIONS_PATH = path.join(REPO_ROOT, 'Data/Raw/mrt/mrt_lines_station_relation_data.json');
 const OUTPUT_FILE = path.join(REPO_ROOT, 'Data/Raw/mrt/operator_mrt_data.json');
 const DELAY_MS = 200;
 const REQUEST_TIMEOUT_MS = 20000;
@@ -351,13 +352,50 @@ async function fetchOperatorMRTData() {
     const spatialDataRaw = await fs.readFile(LTA_SPATIAL_DATA_PATH, 'utf8');
     const spatialData = JSON.parse(spatialDataRaw);
 
+    // Build unified station list from spatial data + live LTA line relations so
+    // newly opened stations are always queried from SMRT/SBST even if absent from LTA Excel.
+    const stationsByName = new Map();
+    const codeToName = new Map();
+    for (const station of (spatialData.stations || [])) {
+        const key = String(station.nameEn || '').trim().toLowerCase();
+        if (!key) continue;
+        const cloned = {
+            nameEn: station.nameEn,
+            codes: [...new Set((station.codes || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean))],
+        };
+        stationsByName.set(key, cloned);
+        for (const c of cloned.codes) codeToName.set(c, key);
+    }
+
+    try {
+        const relRaw = await fs.readFile(LINE_RELATIONS_PATH, 'utf8');
+        const lineRelations = JSON.parse(relRaw);
+        for (const lineRel of (Array.isArray(lineRelations) ? lineRelations : [])) {
+            for (const stn of (lineRel.stations || [])) {
+                const nameEn = String(stn.name || '').trim();
+                const code = String(stn.code || '').trim().toUpperCase();
+                if (!nameEn || !code) continue;
+                const key = codeToName.get(code) || nameEn.toLowerCase();
+                let entry = stationsByName.get(key);
+                if (!entry) {
+                    entry = { nameEn, codes: [] };
+                    stationsByName.set(key, entry);
+                }
+                if (!entry.codes.includes(code)) entry.codes.push(code);
+                codeToName.set(code, key);
+            }
+        }
+    } catch {
+        // Line relations file is optional when running standalone
+    }
+
     const smrtStations = [];
     const sbstStations = [];
 
     const smrtPrefixes = ['NS', 'EW', 'CG', 'CC', 'CE', 'TE', 'BP'];
     const sbstPrefixes = ['NE', 'DT', 'ST', 'SE', 'SW', 'PT', 'PE', 'PW'];
 
-    for (const station of spatialData.stations) {
+    for (const station of stationsByName.values()) {
         let isSmrt = false;
         let isSbst = false;
         for (const code of station.codes) {

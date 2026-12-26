@@ -160,11 +160,15 @@ function isValidOperatorDirection(rawTowards, canonicalStationNames) {
 
 function normalizeDayLabel(raw) {
     if (!raw || typeof raw !== 'string') return '';
-    return raw
+    let label = raw
         .replace(/\u00a0/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
         .replace(/\bMon\s*-\s*Fri\b/gi, 'Mon - Fri');
+    if (/^Sun(?:day)?$/i.test(label) || /^Sun\s*\/\s*PH$/i.test(label)) {
+        label = 'Sun / PH';
+    }
+    return label;
 }
 
 function cleanTimeString(raw) {
@@ -256,14 +260,15 @@ async function runMRTPipeline() {
     fs.mkdirSync(OUTPUT_MRT_DIR, { recursive: true });
 
     if (!testingMode) {
-        // Spatial data must be fetched first because fetchOperatorMRTData reads lta_spatial_data.json
+        // Fetch live LTA station/line relations first so parseLTASpatialData and
+        // fetchOperatorMRTData include newly opened stations missing from LTA's Excel file.
+        await formStationLineRelations();
         await parseLTASpatialData();
         await fetchOSMMRTData();
         await retrieveLTAMRTData();
         await fetchOperatorMRTData();
         await fetchCitymapperMRTData();
         await fetchSgrailMRTData();
-        await formStationLineRelations();
     }
 
     await parseMRTData();
@@ -702,9 +707,27 @@ async function parseMRTData() {
     const preparedSpatialStations = (ltaSpatialData.stations || []).map(ltaStation => {
         const codes = [...new Set((ltaStation.codes || []).map(normalizeStationCode).filter(Boolean))].sort();
         const osmMatch = findOsmStationMatch(osmStations, codes, ltaStation.nameEn);
-        const stationLat = toFiniteFloat(ltaStation.latitude || (osmMatch ? osmMatch.lat : 0));
-        const stationLon = toFiniteFloat(ltaStation.longitude || (osmMatch ? osmMatch.lon : 0));
-        const rawBoundaries = Array.isArray(ltaStation.boundaries) ? ltaStation.boundaries : [];
+        let stationLat = toFiniteFloat(ltaStation.latitude);
+        let stationLon = toFiniteFloat(ltaStation.longitude);
+        if (!isValidSGCoord(stationLat, stationLon)) {
+            const citymapperCoord = citymapperMrtData[ltaStation.nameEn.toLowerCase()];
+            if (citymapperCoord && isValidSGCoord(Number(citymapperCoord.lat), Number(citymapperCoord.lon))) {
+                stationLat = toFiniteFloat(citymapperCoord.lat);
+                stationLon = toFiniteFloat(citymapperCoord.lon);
+                console.log(`[Parser] Used Citymapper coordinates for "${ltaStation.nameEn}": ${stationLat}, ${stationLon}`);
+            } else if (osmMatch && isValidSGCoord(Number(osmMatch.lat), Number(osmMatch.lon))) {
+                stationLat = toFiniteFloat(osmMatch.lat);
+                stationLon = toFiniteFloat(osmMatch.lon);
+            }
+        }
+        let rawBoundaries = Array.isArray(ltaStation.boundaries) ? ltaStation.boundaries : [];
+        if (rawBoundaries.length === 0) {
+            const sgrailBoundaries = sgraildataMrtData[ltaStation.nameEn.toLowerCase()];
+            if (Array.isArray(sgrailBoundaries) && sgrailBoundaries.length > 0) {
+                rawBoundaries = sgrailBoundaries;
+                console.log(`[Parser] Used sgraildata boundaries for "${ltaStation.nameEn}"`);
+            }
+        }
 
         return {
             ltaStation,
@@ -1137,6 +1160,59 @@ function findOperatorData(ltaData, operatorData, stationCodes, stationName = '',
     }
     result.ltaExits = Array.from(ltaExitsMap.values());
 
+    // Drop duplicate LTA directions that copy a canonical line terminus's exact
+    // schedule under a stale/non-terminus label (e.g. Xilin DT36 listing both
+    // "Expo" and "Sungei Bedok" with identical timings).
+    if (timingContext && result.trainFirstLastData.length > 1) {
+        const { codeToLine, lineTermini } = timingContext;
+        const stationLines = [...new Set(normalizedCodes.map(c => codeToLine.get(c)).filter(Boolean))];
+        const canonicalTerminiNorms = new Set();
+        for (const line of stationLines) {
+            for (const terminus of (lineTermini[line] || [])) {
+                const tn = normalizeTowards(terminus);
+                if (tn) {
+                    canonicalTerminiNorms.add(tn);
+                    canonicalTerminiNorms.add(`${tn}${line.toLowerCase()}`);
+                }
+            }
+        }
+        const isCanonicalDir = (towards) => {
+            const cleaned = cleanTowards(towards);
+            if (/\b(East|West)\s+Loop\b/i.test(cleaned)) return true;
+            const norm = normalizeTowards(cleaned);
+            if (canonicalTerminiNorms.has(norm)) return true;
+            const stripped = normalizeTowards(cleaned.replace(/\s*\([A-Z]{2,4}\)\s*$/i, ''));
+            return Boolean(stripped && canonicalTerminiNorms.has(stripped));
+        };
+
+        const scheduleGroups = new Map();
+        for (const dir of result.trainFirstLastData) {
+            const sig = JSON.stringify({ firstTrain: dir.firstTrain, lastTrain: dir.lastTrain });
+            if (!scheduleGroups.has(sig)) scheduleGroups.set(sig, []);
+            scheduleGroups.get(sig).push(dir);
+        }
+
+        const staleDirs = new Set();
+        for (const group of scheduleGroups.values()) {
+            if (group.length < 2) continue;
+            if (!group.some(d => isCanonicalDir(d.towards))) continue;
+            for (const d of group) {
+                if (!isCanonicalDir(d.towards)) {
+                    staleDirs.add(d);
+                }
+            }
+        }
+
+        if (staleDirs.size > 0) {
+            result.trainFirstLastData = result.trainFirstLastData.filter(d => !staleDirs.has(d));
+            seenTowards.clear();
+            for (const d of result.trainFirstLastData) {
+                const norm = normalizeTowards(d.towards);
+                if (norm) seenTowards.add(norm);
+            }
+        }
+    }
+
     // 2. Exits, amenities, and candidate operator train timings
     const operatorExitsMap = new Map();
     const candidateOperatorDirs = [];
@@ -1272,7 +1348,11 @@ function findOperatorData(ltaData, operatorData, stationCodes, stationName = '',
 
             for (const terminus of (lineTermini[line] || [])) {
                 const termNorm = normalizeTowards(terminus);
-                if (!termNorm || termNorm === stationNameNorm || seenTowards.has(termNorm)) continue;
+                if (!termNorm || termNorm === stationNameNorm) continue;
+                const alreadyPresent =
+                    seenTowards.has(termNorm) ||
+                    seenTowards.has(`${termNorm}${line.toLowerCase()}`);
+                if (alreadyPresent) continue;
 
                 // Prefer the operator that actually runs this line (e.g. SBST for NEL at Dhoby Ghaut)
                 const preferredMatch = candidateOperatorDirs.find(({ operator, dir }) =>
