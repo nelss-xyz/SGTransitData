@@ -80,7 +80,10 @@ const STOP_NAME_ABBREV_RULES = [
 ];
 
 const PRIVATE_PICKUP_STOP_RE =
-    /\b(pick[\s-]*up|drop[\s-]*off|taxi\s*stand|coach\s*(bay|stand)|lobby|podium|a&e|entrance|duck\s*hub|ducktours|along\s+the\s+road|outside)\b/i;
+    /\b(pick[\s-]*up|drop[\s-]*off|pudo|taxi\s*stand|coach\s*(bay|stand)|lobby|podium|a&e|entrance|duck\s*hub|ducktours|along\s+the\s+road|outside|in\s+front\s+of|car\s*park|shuttle\s+bus\s+stop)\b/i;
+
+const LOCAL_LEG_MIN_METERS = 20;
+const LOCAL_LEG_MAX_METERS = 1500;
 
 const RAW_DIR = path.resolve(__dirname, '../../../Data/Raw/bus');
 const OUTPUT_DIR = path.resolve(__dirname, '../../../Data/Output/bus');
@@ -509,6 +512,48 @@ function isPrivatePickupStopName(name) {
     return PRIVATE_PICKUP_STOP_RE.test(s);
 }
 
+/**
+ * Compute a local unit travel vector [east, north] for a road leg between two
+ * stops, ignoring very short (<20m) or expressway-scale (>1500m) jumps.
+ */
+function unitLocalLegVector(from, to) {
+    if (!from || !to) return null;
+    const dist = haversineDistance(from[0], from[1], to[0], to[1]);
+    if (dist <= LOCAL_LEG_MIN_METERS || dist > LOCAL_LEG_MAX_METERS) return null;
+    const cosLat = Math.cos((((from[0] + to[0]) / 2) * Math.PI) / 180);
+    const dx = (to[1] - from[1]) * cosLat;
+    const dy = to[0] - from[0];
+    const len = Math.hypot(dx, dy);
+    return len > 0 ? [dx / len, dy / len] : null;
+}
+
+/**
+ * Compute a reliable local road travel unit vector at `curCoord` from its
+ * immediate predecessor/successor legs. Returns null on sharp turns (>60 deg)
+ * where inbound and outbound legs disagree, or when no local leg exists.
+ */
+function computeLocalTravelVector(prevCoord, curCoord, nextCoord) {
+    const uIn = unitLocalLegVector(prevCoord, curCoord);
+    const uOut = unitLocalLegVector(curCoord, nextCoord);
+    if (uIn && uOut) {
+        if (uIn[0] * uOut[0] + uIn[1] * uOut[1] < 0.5) return null;
+        const sx = uIn[0] + uOut[0];
+        const sy = uIn[1] + uOut[1];
+        const len = Math.hypot(sx, sy);
+        return len > 0 ? [sx / len, sy / len] : null;
+    }
+    return uIn || uOut || null;
+}
+
+function avgDirectionDot(ltaVecs, dmVec) {
+    if (!Array.isArray(ltaVecs) || ltaVecs.length === 0 || !dmVec) return null;
+    let sum = 0;
+    for (const v of ltaVecs) {
+        sum += v[0] * dmVec[0] + v[1] * dmVec[1];
+    }
+    return sum / ltaVecs.length;
+}
+
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
 async function parseBusData() {
@@ -554,11 +599,76 @@ async function parseBusData() {
         return null;
     };
 
-    // Collect neighboring valid stop coordinates and route travel vectors for non-standard
-    // stops from lta_routes (used to disambiguate invalid-coord matches and opposite-side stops).
+    // ── 1b. Build DataMall service metadata & route sequences early ──────────
+    // Needed before stop dedup to compute consensus DM stop travel vectors and
+    // consecutive route triplets (prev → X → next) for directional/sandwich matching.
+
+    const dmServicesByNo = {};
+    for (const s of dmServicesRaw) {
+        if (!s || !s.ServiceNo) continue;
+        if (!dmServicesByNo[s.ServiceNo]) dmServicesByNo[s.ServiceNo] = [];
+        dmServicesByNo[s.ServiceNo].push(s);
+    }
+
+    const dmRoutesByNo = {};
+    for (const r of dmRoutesRaw) {
+        if (!r || !r.ServiceNo || !r.BusStopCode) continue;
+        const svc = r.ServiceNo;
+        const dir = Number(r.Direction) || 1;
+        if (!dmRoutesByNo[svc]) dmRoutesByNo[svc] = {};
+        if (!dmRoutesByNo[svc][dir]) dmRoutesByNo[svc][dir] = [];
+        dmRoutesByNo[svc][dir].push({ seq: Number(r.StopSequence), code: r.BusStopCode });
+    }
+    for (const svc of Object.keys(dmRoutesByNo)) {
+        for (const dir of Object.keys(dmRoutesByNo[svc])) {
+            dmRoutesByNo[svc][dir].sort((a, b) => a.seq - b.seq);
+            dmRoutesByNo[svc][dir] = dmRoutesByNo[svc][dir].map((r) => r.code);
+        }
+    }
+
+    const dmVecSumByStop = new Map();
+    const dmSandwichByPair = new Map();
+    for (const dirs of Object.values(dmRoutesByNo)) {
+        for (const seq of Object.values(dirs)) {
+            for (let i = 0; i < seq.length; i++) {
+                const code = seq[i];
+                const cur = getKnownValidCoord(code);
+                if (!cur) continue;
+                const prev = i > 0 ? getKnownValidCoord(seq[i - 1]) : null;
+                const next = i + 1 < seq.length ? getKnownValidCoord(seq[i + 1]) : null;
+                const vec = computeLocalTravelVector(prev, cur, next);
+                if (vec) {
+                    const acc = dmVecSumByStop.get(code) || { x: 0, y: 0, n: 0 };
+                    acc.x += vec[0];
+                    acc.y += vec[1];
+                    acc.n += 1;
+                    dmVecSumByStop.set(code, acc);
+                }
+                if (i > 0 && i + 1 < seq.length) {
+                    const pairKey = `${seq[i - 1]}|${seq[i + 1]}`;
+                    if (!dmSandwichByPair.has(pairKey)) dmSandwichByPair.set(pairKey, new Set());
+                    dmSandwichByPair.get(pairKey).add(code);
+                }
+            }
+        }
+    }
+
+    const dmStopVectors = new Map();
+    for (const [code, acc] of dmVecSumByStop) {
+        const len = Math.hypot(acc.x, acc.y);
+        // Require routes through this stop to agree on heading (mean resultant length >= 0.5)
+        if (acc.n > 0 && len / acc.n >= 0.5) {
+            dmStopVectors.set(code, [acc.x / len, acc.y / len]);
+        }
+    }
+
+    // Collect neighboring valid stop coordinates, local road travel vectors, and
+    // immediate neighbor pairs for non-standard stops on LTA-only special services.
     const adjacentCoordsByStop = new Map();
     const travelVectorsByStop = new Map();
-    for (const info of Object.values(ltaRoutesRaw)) {
+    const neighborPairsByStop = new Map();
+    for (const [svcKey, info] of Object.entries(ltaRoutesRaw)) {
+        if (dmServicesByNo[svcKey]) continue;
         for (const dir of info.directions || []) {
             const stops = dir.stops || [];
             for (let i = 0; i < stops.length; i++) {
@@ -580,14 +690,18 @@ async function parseBusData() {
                     adjacentCoordsByStop.get(code).push(...neighbors);
                 }
 
+                const curCoord = getKnownValidCoord(code);
                 const prevCoord = i > 0 ? getKnownValidCoord(stops[i - 1]) : null;
                 const nextCoord = i + 1 < stops.length ? getKnownValidCoord(stops[i + 1]) : null;
-                const curCoord = getKnownValidCoord(code);
-                const from = prevCoord || curCoord;
-                const to = nextCoord || curCoord;
-                if (from && to && haversineDistance(from[0], from[1], to[0], to[1]) > 20) {
+                const localVec = curCoord ? computeLocalTravelVector(prevCoord, curCoord, nextCoord) : null;
+                if (localVec) {
                     if (!travelVectorsByStop.has(code)) travelVectorsByStop.set(code, []);
-                    travelVectorsByStop.get(code).push({ from, to });
+                    travelVectorsByStop.get(code).push(localVec);
+                }
+
+                if (i > 0 && i + 1 < stops.length) {
+                    if (!neighborPairsByStop.has(code)) neighborPairsByStop.set(code, []);
+                    neighborPairsByStop.get(code).push([stops[i - 1], stops[i + 1]]);
                 }
             }
         }
@@ -596,7 +710,7 @@ async function parseBusData() {
     // ── 1a. Build non-standard → standard stop code remapping ────────────────
     const ltaNonStandard = ltaStopsRaw.filter((s) => s && s.code && s.code.startsWith('-'));
     const dmStandard = dmStopsRaw
-        .filter((s) => s && isValidCoord(s.Latitude, s.Longitude))
+        .filter((s) => s && s.BusStopCode && isValidCoord(s.Latitude, s.Longitude))
         .map((std) => ({
             std,
             normName: normalizeBusStopName(std.Description),
@@ -604,7 +718,27 @@ async function parseBusData() {
     const nonStandardToStandard = {};
     let invalidCoordRemapped = 0;
     let proximityRemapped = 0;
+    let sandwichRemapped = 0;
 
+    const findNearbyDmStops = (lat, lng, maxDistMeters) => {
+        const degTol = (maxDistMeters + 40) / METERS_PER_DEG_LAT;
+        const nearby = [];
+        for (const { std } of dmStandard) {
+            if (Math.abs(std.Latitude - lat) > degTol || Math.abs(std.Longitude - lng) > degTol) {
+                continue;
+            }
+            const dist = haversineDistance(lat, lng, std.Latitude, std.Longitude);
+            if (dist <= maxDistMeters) {
+                nearby.push({ std, dist });
+            }
+        }
+        nearby.sort((a, b) => a.dist - b.dist);
+        return nearby;
+    };
+
+    // Pass 1: Tier 1 (normalized name <=200m), Tier 2 (exact coord <=5m),
+    // Tier 3 (<=30m with DM direction agreement & LHT road-side verification),
+    // and invalid-coord recovery.
     for (const ns of ltaNonStandard) {
         const nsNormName = normalizeBusStopName(ns.name);
         if (!nsNormName) continue;
@@ -631,19 +765,8 @@ async function parseBusData() {
             // Skip proximity-only remapping for genuinely private pick-up/drop-off/coach/lobby points
             if (isPrivatePickupStopName(ns.name)) continue;
 
-            // Find closest standard 5-digit stops within 60m for renamed public stop dedup
-            const nearby = [];
-            for (const { std } of dmStandard) {
-                if (Math.abs(std.Latitude - ns.lat) > 0.001 || Math.abs(std.Longitude - ns.lng) > 0.001) {
-                    continue;
-                }
-                const dist = haversineDistance(ns.lat, ns.lng, std.Latitude, std.Longitude);
-                if (dist <= 60) {
-                    nearby.push({ std, dist });
-                }
-            }
+            const nearby = findNearbyDmStops(ns.lat, ns.lng, 60);
             if (nearby.length === 0) continue;
-            nearby.sort((a, b) => a.dist - b.dist);
 
             // Tier 2: Exact-coordinate match (<=5m) — same stop pole after a rename
             if (nearby[0].dist <= 5) {
@@ -652,46 +775,60 @@ async function parseBusData() {
                 continue;
             }
 
-            // Tier 3: Close proximity (<=30m) — either unambiguous unique stop (>50m to 2nd)
-            // or disambiguated to the correct side of the road via Singapore left-hand-traffic geometry
+            // Tier 3: Close proximity (<=30m) verified against DM travel direction & SG LHT geometry
             if (nearby[0].dist <= 30) {
+                const ltaVecs = travelVectorsByStop.get(ns.code) || [];
                 const closeCandidates = nearby.filter((x) => x.dist <= 35);
+
+                // Tier 3a: Unique standard stop within 35m (2nd > 50m), direction-compatible
                 if (closeCandidates.length === 1 && (!nearby[1] || nearby[1].dist > 50)) {
-                    nonStandardToStandard[ns.code] = nearby[0].std.BusStopCode;
-                    proximityRemapped++;
-                    continue;
+                    const cand = nearby[0].std;
+                    const dot = avgDirectionDot(ltaVecs, dmStopVectors.get(cand.BusStopCode));
+                    if (dot === null || dot >= 0.3) {
+                        nonStandardToStandard[ns.code] = cand.BusStopCode;
+                        proximityRemapped++;
+                        continue;
+                    }
                 }
 
-                const vecs = travelVectorsByStop.get(ns.code) || [];
-                if (vecs.length > 0 && closeCandidates.length >= 2) {
-                    const cosLat = Math.cos((ns.lat * Math.PI) / 180);
-                    const midLat =
-                        closeCandidates.reduce((sum, c) => sum + c.std.Latitude, 0) / closeCandidates.length;
-                    const midLng =
-                        closeCandidates.reduce((sum, c) => sum + c.std.Longitude, 0) / closeCandidates.length;
+                // Tier 3b: Pair of opposite-side stops on the same road, disambiguated via
+                // Singapore left-hand-traffic cross product AND DM travel-direction agreement
+                if (closeCandidates.length === 2 && ltaVecs.length > 0) {
+                    const road0 = (closeCandidates[0].std.RoadName || '').trim().toLowerCase();
+                    const road1 = (closeCandidates[1].std.RoadName || '').trim().toLowerCase();
+                    if (road0 && road0 === road1) {
+                        const cosLat = Math.cos((ns.lat * Math.PI) / 180);
+                        const midLat = (closeCandidates[0].std.Latitude + closeCandidates[1].std.Latitude) / 2;
+                        const midLng = (closeCandidates[0].std.Longitude + closeCandidates[1].std.Longitude) / 2;
 
-                    const leftCandidates = [];
-                    for (const cand of closeCandidates) {
-                        let leftVotes = 0;
-                        for (const { from, to } of vecs) {
-                            const vx = (to[1] - from[1]) * cosLat;
-                            const vy = to[0] - from[0];
-                            const px = (cand.std.Longitude - midLng) * cosLat;
-                            const py = cand.std.Latitude - midLat;
-                            // 2D cross product > 0 means candidate lies to the LEFT of travel vector (SG LHT)
-                            const cross = vx * py - vy * px;
-                            if (cross > 0) leftVotes++;
-                            else if (cross < 0) leftVotes--;
-                        }
-                        if (leftVotes > 0) {
-                            leftCandidates.push({ ...cand, leftVotes });
-                        }
-                    }
+                        const passing = [];
+                        for (const cand of closeCandidates) {
+                            let leftVotes = 0;
+                            for (const v of ltaVecs) {
+                                const px = (cand.std.Longitude - midLng) * cosLat;
+                                const py = cand.std.Latitude - midLat;
+                                // 2D cross product > 0 means candidate lies to the LEFT of travel vector (SG LHT)
+                                const cross = v[0] * py - v[1] * px;
+                                if (cross > 0) leftVotes++;
+                                else if (cross < 0) leftVotes--;
+                            }
+                            if (leftVotes <= 0) continue;
 
-                    leftCandidates.sort((a, b) => a.dist - b.dist);
-                    if (leftCandidates.length === 1 && leftCandidates[0].dist <= 30) {
-                        nonStandardToStandard[ns.code] = leftCandidates[0].std.BusStopCode;
-                        proximityRemapped++;
+                            const dot = avgDirectionDot(ltaVecs, dmStopVectors.get(cand.std.BusStopCode));
+                            if (dot !== null && dot < 0.3) continue;
+
+                            passing.push(cand);
+                        }
+
+                        // Require unique winner that doesn't contradict proximity (>5m farther than closest stop)
+                        if (
+                            passing.length === 1 &&
+                            passing[0].dist <= 30 &&
+                            passing[0].dist <= closeCandidates[0].dist + 5
+                        ) {
+                            nonStandardToStandard[ns.code] = passing[0].std.BusStopCode;
+                            proximityRemapped++;
+                        }
                     }
                 }
             }
@@ -725,8 +862,47 @@ async function parseBusData() {
             }
         }
     }
+
+    // Pass 2 (Tier 4): Route-neighbor sandwiching (prev → X → next in DataMall routes)
+    // safely recovers renamed/slightly relocated stops (<=100m) and sharp-turn corners
+    // when X is also within 5m of the closest DataMall stop.
+    const pass1Remaps = { ...nonStandardToStandard };
+    for (const ns of ltaNonStandard) {
+        if (nonStandardToStandard[ns.code]) continue;
+        if (!normalizeBusStopName(ns.name)) continue;
+        if (!isValidCoord(ns.lat, ns.lng) || isPrivatePickupStopName(ns.name)) continue;
+
+        const pairs = neighborPairsByStop.get(ns.code);
+        if (!pairs || pairs.length === 0) continue;
+
+        const nearby = findNearbyDmStops(ns.lat, ns.lng, 100);
+        if (nearby.length === 0) continue;
+        const nearestDmDist = nearby[0].dist;
+
+        const sandwichMatches = new Set();
+        for (const [prevCode, nextCode] of pairs) {
+            const resolvedPrev = pass1Remaps[prevCode] || prevCode;
+            const resolvedNext = pass1Remaps[nextCode] || nextCode;
+            const mids = dmSandwichByPair.get(`${resolvedPrev}|${resolvedNext}`);
+            if (!mids) continue;
+            for (const midCode of mids) {
+                const dm = dmStopMap[midCode];
+                if (!dm || !isValidCoord(dm.Latitude, dm.Longitude)) continue;
+                const dist = haversineDistance(ns.lat, ns.lng, dm.Latitude, dm.Longitude);
+                if (dist <= 100 && dist <= nearestDmDist + 5) {
+                    sandwichMatches.add(midCode);
+                }
+            }
+        }
+
+        if (sandwichMatches.size === 1) {
+            nonStandardToStandard[ns.code] = [...sandwichMatches][0];
+            sandwichRemapped++;
+        }
+    }
+
     console.log(
-        `  Stop dedup table: ${Object.keys(nonStandardToStandard).length} non-standard codes remapped (${proximityRemapped} via proximity/LHT, ${invalidCoordRemapped} recovered from invalid coords)`
+        `  Stop dedup table: ${Object.keys(nonStandardToStandard).length} non-standard codes remapped (${proximityRemapped} via proximity/LHT, ${sandwichRemapped} via route sandwich, ${invalidCoordRemapped} recovered from invalid coords)`
     );
 
     const resolveCode = (code) => nonStandardToStandard[code] || code;
@@ -770,31 +946,6 @@ async function parseBusData() {
     const stopNameMap = {};
     for (const [code, s] of Object.entries(allStops)) {
         stopNameMap[code] = s.Name;
-    }
-
-    // ── 2. Build DataMall service → directions metadata ──────────────────────
-
-    const dmServicesByNo = {};
-    for (const s of dmServicesRaw) {
-        if (!dmServicesByNo[s.ServiceNo]) dmServicesByNo[s.ServiceNo] = [];
-        dmServicesByNo[s.ServiceNo].push(s);
-    }
-
-    // ── 3. Build DataMall route stop sequences ───────────────────────────────
-
-    const dmRoutesByNo = {};
-    for (const r of dmRoutesRaw) {
-        const svc = r.ServiceNo;
-        const dir = Number(r.Direction) || 1;
-        if (!dmRoutesByNo[svc]) dmRoutesByNo[svc] = {};
-        if (!dmRoutesByNo[svc][dir]) dmRoutesByNo[svc][dir] = [];
-        dmRoutesByNo[svc][dir].push({ seq: Number(r.StopSequence), code: r.BusStopCode });
-    }
-    for (const svc of Object.keys(dmRoutesByNo)) {
-        for (const dir of Object.keys(dmRoutesByNo[svc])) {
-            dmRoutesByNo[svc][dir].sort((a, b) => a.seq - b.seq);
-            dmRoutesByNo[svc][dir] = dmRoutesByNo[svc][dir].map((r) => r.code);
-        }
     }
 
     // ── 4. Build services output ─────────────────────────────────────────────
