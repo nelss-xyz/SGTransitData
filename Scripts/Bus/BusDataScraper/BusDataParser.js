@@ -58,6 +58,30 @@ const LNG_MIN = 103.50;
 const LNG_MAX = 104.20;
 const METERS_PER_DEG_LAT = 111320;
 
+const STOP_NAME_ABBREV_RULES = [
+    [/\bblock\b/g, 'blk'],
+    [/\bblocks\b/g, 'blks'],
+    [/\bopposite\b/g, 'opp'],
+    [/\bbefore\b/g, 'bef'],
+    [/\bafter\b/g, 'aft'],
+    [/\bang\s+mo\s+kio\b/g, 'amk'],
+    [/\bstation\b/g, 'stn'],
+    [/\bcentre\b/g, 'ctr'],
+    [/\bcenter\b/g, 'ctr'],
+    [/\broad\b/g, 'rd'],
+    [/\bavenue\b/g, 'ave'],
+    [/\bdrive\b/g, 'dr'],
+    [/\bgardens\b/g, 'gdns'],
+    [/\bhospital\b/g, 'hosp'],
+    [/\bbuilding\b/g, 'bldg'],
+    [/\bterminal\b/g, 'ter'],
+    [/\binterchange\b/g, 'int'],
+    [/\bsingapore\b/g, "s'pore"],
+];
+
+const PRIVATE_PICKUP_STOP_RE =
+    /\b(pick[\s-]*up|drop[\s-]*off|taxi\s*stand|coach\s*(bay|stand)|lobby|podium|a&e|entrance|duck\s*hub|ducktours|along\s+the\s+road|outside)\b/i;
+
 const RAW_DIR = path.resolve(__dirname, '../../../Data/Raw/bus');
 const OUTPUT_DIR = path.resolve(__dirname, '../../../Data/Output/bus');
 
@@ -471,6 +495,20 @@ function orientPolylineToStops(encodedPoly, routeStops, allStops) {
     return polyline.encode(revPts);
 }
 
+function normalizeBusStopName(name) {
+    let s = String(name || '').trim().toLowerCase();
+    for (const [re, rep] of STOP_NAME_ABBREV_RULES) {
+        s = s.replace(re, rep);
+    }
+    return s.replace(/\s+/g, ' ').trim();
+}
+
+function isPrivatePickupStopName(name) {
+    const s = String(name || '').trim();
+    if (/^bus[\s-]*stop\b/i.test(s)) return false;
+    return PRIVATE_PICKUP_STOP_RE.test(s);
+}
+
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
 async function parseBusData() {
@@ -516,9 +554,10 @@ async function parseBusData() {
         return null;
     };
 
-    // Collect neighboring valid stop coordinates for non-standard stops from lta_routes
-    // to disambiguate name-only fallback matches when upstream coordinates are corrupt.
+    // Collect neighboring valid stop coordinates and route travel vectors for non-standard
+    // stops from lta_routes (used to disambiguate invalid-coord matches and opposite-side stops).
     const adjacentCoordsByStop = new Map();
+    const travelVectorsByStop = new Map();
     for (const info of Object.values(ltaRoutesRaw)) {
         for (const dir of info.directions || []) {
             const stops = dir.stops || [];
@@ -540,53 +579,137 @@ async function parseBusData() {
                     if (!adjacentCoordsByStop.has(code)) adjacentCoordsByStop.set(code, []);
                     adjacentCoordsByStop.get(code).push(...neighbors);
                 }
+
+                const prevCoord = i > 0 ? getKnownValidCoord(stops[i - 1]) : null;
+                const nextCoord = i + 1 < stops.length ? getKnownValidCoord(stops[i + 1]) : null;
+                const curCoord = getKnownValidCoord(code);
+                const from = prevCoord || curCoord;
+                const to = nextCoord || curCoord;
+                if (from && to && haversineDistance(from[0], from[1], to[0], to[1]) > 20) {
+                    if (!travelVectorsByStop.has(code)) travelVectorsByStop.set(code, []);
+                    travelVectorsByStop.get(code).push({ from, to });
+                }
             }
         }
     }
 
     // ── 1a. Build non-standard → standard stop code remapping ────────────────
     const ltaNonStandard = ltaStopsRaw.filter((s) => s && s.code && s.code.startsWith('-'));
-    const dmStandard = dmStopsRaw.filter((s) => s && isValidCoord(s.Latitude, s.Longitude));
+    const dmStandard = dmStopsRaw
+        .filter((s) => s && isValidCoord(s.Latitude, s.Longitude))
+        .map((std) => ({
+            std,
+            normName: normalizeBusStopName(std.Description),
+        }));
     const nonStandardToStandard = {};
     let invalidCoordRemapped = 0;
+    let proximityRemapped = 0;
 
     for (const ns of ltaNonStandard) {
-        const nsName = (ns.name || '').trim().toLowerCase();
-        if (!nsName) continue;
+        const nsNormName = normalizeBusStopName(ns.name);
+        if (!nsNormName) continue;
 
-        const nameMatches = dmStandard.filter(
-            (std) => (std.Description || '').trim().toLowerCase() === nsName
-        );
-        if (nameMatches.length === 0) continue;
+        const nameMatches = dmStandard.filter((entry) => entry.normName === nsNormName);
 
         if (isValidCoord(ns.lat, ns.lng)) {
-            // Standard geometric proximity dedup (name + <=100m)
-            const validMatches = [];
-            for (const std of nameMatches) {
-                const dist = haversineDistance(ns.lat, ns.lng, std.Latitude, std.Longitude);
-                if (dist <= 100) {
-                    validMatches.push({ std, dist });
+            // Tier 1: Normalized name match within 200m
+            if (nameMatches.length > 0) {
+                const validMatches = [];
+                for (const { std } of nameMatches) {
+                    const dist = haversineDistance(ns.lat, ns.lng, std.Latitude, std.Longitude);
+                    if (dist <= 200) {
+                        validMatches.push({ std, dist });
+                    }
+                }
+                if (validMatches.length > 0) {
+                    validMatches.sort((a, b) => a.dist - b.dist);
+                    nonStandardToStandard[ns.code] = validMatches[0].std.BusStopCode;
+                    continue;
                 }
             }
-            if (validMatches.length > 0) {
-                validMatches.sort((a, b) => a.dist - b.dist);
-                nonStandardToStandard[ns.code] = validMatches[0].std.BusStopCode;
+
+            // Skip proximity-only remapping for genuinely private pick-up/drop-off/coach/lobby points
+            if (isPrivatePickupStopName(ns.name)) continue;
+
+            // Find closest standard 5-digit stops within 60m for renamed public stop dedup
+            const nearby = [];
+            for (const { std } of dmStandard) {
+                if (Math.abs(std.Latitude - ns.lat) > 0.001 || Math.abs(std.Longitude - ns.lng) > 0.001) {
+                    continue;
+                }
+                const dist = haversineDistance(ns.lat, ns.lng, std.Latitude, std.Longitude);
+                if (dist <= 60) {
+                    nearby.push({ std, dist });
+                }
+            }
+            if (nearby.length === 0) continue;
+            nearby.sort((a, b) => a.dist - b.dist);
+
+            // Tier 2: Exact-coordinate match (<=5m) — same stop pole after a rename
+            if (nearby[0].dist <= 5) {
+                nonStandardToStandard[ns.code] = nearby[0].std.BusStopCode;
+                proximityRemapped++;
+                continue;
+            }
+
+            // Tier 3: Close proximity (<=30m) — either unambiguous unique stop (>50m to 2nd)
+            // or disambiguated to the correct side of the road via Singapore left-hand-traffic geometry
+            if (nearby[0].dist <= 30) {
+                const closeCandidates = nearby.filter((x) => x.dist <= 35);
+                if (closeCandidates.length === 1 && (!nearby[1] || nearby[1].dist > 50)) {
+                    nonStandardToStandard[ns.code] = nearby[0].std.BusStopCode;
+                    proximityRemapped++;
+                    continue;
+                }
+
+                const vecs = travelVectorsByStop.get(ns.code) || [];
+                if (vecs.length > 0 && closeCandidates.length >= 2) {
+                    const cosLat = Math.cos((ns.lat * Math.PI) / 180);
+                    const midLat =
+                        closeCandidates.reduce((sum, c) => sum + c.std.Latitude, 0) / closeCandidates.length;
+                    const midLng =
+                        closeCandidates.reduce((sum, c) => sum + c.std.Longitude, 0) / closeCandidates.length;
+
+                    const leftCandidates = [];
+                    for (const cand of closeCandidates) {
+                        let leftVotes = 0;
+                        for (const { from, to } of vecs) {
+                            const vx = (to[1] - from[1]) * cosLat;
+                            const vy = to[0] - from[0];
+                            const px = (cand.std.Longitude - midLng) * cosLat;
+                            const py = cand.std.Latitude - midLat;
+                            // 2D cross product > 0 means candidate lies to the LEFT of travel vector (SG LHT)
+                            const cross = vx * py - vy * px;
+                            if (cross > 0) leftVotes++;
+                            else if (cross < 0) leftVotes--;
+                        }
+                        if (leftVotes > 0) {
+                            leftCandidates.push({ ...cand, leftVotes });
+                        }
+                    }
+
+                    leftCandidates.sort((a, b) => a.dist - b.dist);
+                    if (leftCandidates.length === 1 && leftCandidates[0].dist <= 30) {
+                        nonStandardToStandard[ns.code] = leftCandidates[0].std.BusStopCode;
+                        proximityRemapped++;
+                    }
+                }
             }
         } else {
             // Upstream coordinate is corrupt/missing — discard it and attempt safe name-based recovery
             if (nameMatches.length === 1) {
-                nonStandardToStandard[ns.code] = nameMatches[0].BusStopCode;
+                nonStandardToStandard[ns.code] = nameMatches[0].std.BusStopCode;
                 invalidCoordRemapped++;
                 console.warn(
-                    `  [Dedup] Stop ${ns.code} ("${ns.name}") had invalid coords (${ns.lat}, ${ns.lng}); remapped via unique name match → ${nameMatches[0].BusStopCode}`
+                    `  [Dedup] Stop ${ns.code} ("${ns.name}") had invalid coords (${ns.lat}, ${ns.lng}); remapped via unique name match → ${nameMatches[0].std.BusStopCode}`
                 );
-            } else {
+            } else if (nameMatches.length > 1) {
                 const adj = adjacentCoordsByStop.get(ns.code);
                 if (adj && adj.length > 0) {
                     const avgLat = adj.reduce((s, p) => s + p[0], 0) / adj.length;
                     const avgLng = adj.reduce((s, p) => s + p[1], 0) / adj.length;
                     const scored = nameMatches
-                        .map((std) => ({
+                        .map(({ std }) => ({
                             std,
                             dist: haversineDistance(avgLat, avgLng, std.Latitude, std.Longitude),
                         }))
@@ -603,7 +726,7 @@ async function parseBusData() {
         }
     }
     console.log(
-        `  Stop dedup table: ${Object.keys(nonStandardToStandard).length} non-standard codes remapped (${invalidCoordRemapped} recovered from invalid coords)`
+        `  Stop dedup table: ${Object.keys(nonStandardToStandard).length} non-standard codes remapped (${proximityRemapped} via proximity/LHT, ${invalidCoordRemapped} recovered from invalid coords)`
     );
 
     const resolveCode = (code) => nonStandardToStandard[code] || code;
@@ -728,8 +851,13 @@ async function parseBusData() {
             const validSeq = [];
             const stripped = [];
             for (const code of resolved) {
-                if (allStops[code]) validSeq.push(code);
-                else stripped.push(code);
+                if (allStops[code]) {
+                    if (validSeq[validSeq.length - 1] !== code) {
+                        validSeq.push(code);
+                    }
+                } else {
+                    stripped.push(code);
+                }
             }
             if (stripped.length > 0) {
                 console.warn(
