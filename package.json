@@ -13,6 +13,8 @@
     "test": "node Scripts/validateOutput.js",
     "data": "node index.js",
     "mrt": "node Scripts/MRT/MRTDataParser.js",
+    "mrt:gtfs": "node Scripts/MRT/fetchGTFSSchedule.js",
+    "test:gtfs": "node Scripts/MRT/validateGTFSSchedule.js",
     "bus": "node Scripts/Bus/BusDataScraper/BusDataParser.js",
     "changes": "node Scripts/generateChangesSummary.js"
   },

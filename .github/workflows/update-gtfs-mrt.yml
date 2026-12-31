@@ -1,0 +1,81 @@
+name: Update GTFS MRT schedules
+
+on:
+  schedule:
+    - cron: '0 20 * * *' # Daily at 04:00 SGT
+  workflow_dispatch:
+
+concurrency:
+  group: update-gtfs-mrt
+  cancel-in-progress: true
+
+jobs:
+  publish-gtfs-mrt:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Fetch and validate GTFS MRT schedule
+        env:
+          LTA_ACCOUNT_KEY: ${{ secrets.LTA_ACCOUNT_KEY }}
+        run: |
+          npm run mrt:gtfs
+          npm run test:gtfs
+
+      - name: Publish orphan gtfs-mrt branch
+        run: |
+          SOURCE_SHA=$(git rev-parse --short HEAD)
+          STAGE_DIR=$(mktemp -d)
+
+          cp Data/GTFS-MRT/gtfs-calendar.json "${STAGE_DIR}/gtfs-calendar.json"
+          cp -r Data/GTFS-MRT/gtfs-schedules "${STAGE_DIR}/gtfs-schedules"
+
+          TOTAL_BYTES=$(find "${STAGE_DIR}" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+          TOTAL_MB=$(awk -v bytes="${TOTAL_BYTES}" 'BEGIN {printf "%.2f", bytes/1048576}')
+          echo "gtfs-mrt branch size: ${TOTAL_MB} MB"
+
+          MAX_BYTES=$((15 * 1024 * 1024))
+          if [ "${TOTAL_BYTES}" -gt "${MAX_BYTES}" ]; then
+            echo "::error::gtfs-mrt payload (${TOTAL_MB} MB) exceeds 15 MB safety cap."
+            exit 1
+          fi
+
+          # Fetch existing gtfs-mrt tree hash to skip no-op pushes
+          OLD_TREE=""
+          if git fetch --depth=1 origin refs/heads/gtfs-mrt:refs/remotes/origin/gtfs-mrt >/dev/null 2>&1; then
+            OLD_TREE=$(git rev-parse --verify origin/gtfs-mrt^{tree} 2>/dev/null || true)
+          fi
+
+          git config user.name "GitHub Actions"
+          git config user.email "actions@users.noreply.github.com"
+
+          git checkout --orphan gtfs-mrt-publish-tmp
+          git rm -rf --ignore-unmatch . >/dev/null
+          git clean -fdx
+
+          mv "${STAGE_DIR}/gtfs-calendar.json" ./gtfs-calendar.json
+          mv "${STAGE_DIR}/gtfs-schedules" ./gtfs-schedules
+          rm -rf "${STAGE_DIR}"
+
+          git add -A gtfs-calendar.json gtfs-schedules
+          git commit -m "Update GTFS MRT schedules (${SOURCE_SHA})"
+
+          NEW_TREE=$(git rev-parse HEAD^{tree})
+          if [ -n "${OLD_TREE}" ] && [ "${OLD_TREE}" = "${NEW_TREE}" ]; then
+            echo "No changes in gtfs-mrt tree (${NEW_TREE}); skipping force-push."
+            exit 0
+          fi
+
+          git push --force origin HEAD:refs/heads/gtfs-mrt

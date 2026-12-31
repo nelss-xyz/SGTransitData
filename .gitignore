@@ -5,6 +5,7 @@
 /Data/Raw/mrt/*
 /Data/Raw/LTA/*
 /Data/Output/bus/Crowd Levels/
+/Data/GTFS-MRT/
 node_modules/
 *.log
 .vscode/
